@@ -1,4 +1,4 @@
-"""Fetch only the reviewed US ECSU release basket from Bloomberg Desktop."""
+"""Fetch the US ECSU release basket and three prior-month employment levels."""
 from collections import defaultdict
 from datetime import date, timedelta, datetime
 from pathlib import Path
@@ -17,8 +17,59 @@ ACCEPT = ("Matched", "Joint")
 SNAPSHOT_HASH = "5be3a0dfc59dfca71ad1892d5380dd8b8aa3657acd36968c6f5e83a6cf7b3c64"
 
 
+# Levels are revised BLS payrolls in thousands. Private BLS employment scales ADP.
+EMPLOYMENT = {"payroll_change": "NFP T Index", "ADP": "NFP P Index",
+              "USMMMNCH": "USMMMANU Index"}
+PRINT_COLUMNS = ["id", "reference", "published", "value", "stage", "status", "ticker"]
+LEVEL_COLUMNS = ["level_ticker", "level_reference", "prior_jobs"]
+LEVEL_HASH = "a1d911bca1a1c77f8760391e2c286a2c358b0c9e5add240b1e0b8d6c6de70091"
+
+
+def add_payroll_levels(frame, history):
+    """Match only the preceding reference month, including delayed and joint releases."""
+    values = {}
+    for ticker in EMPLOYMENT.values():
+        for row in history.get(ticker, ()):
+            value = row.get("PX_LAST")
+            if value is None:
+                continue
+            date_text = row["date"].isoformat()
+            key = (ticker, date_text[:7])
+            if key in values or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"Invalid or duplicate employment level {key}")
+            values[key] = (date_text, float(value))
+    frame["level_ticker"] = frame.id.map(EMPLOYMENT)
+    matched = []
+    for r in frame.itertuples():
+        if r.id not in EMPLOYMENT or r.status not in ACCEPT:
+            matched.append((None, None))
+            continue
+        prior = str(pd.Period(r.reference, freq="M") - 1)
+        key = (r.level_ticker, prior)
+        if key not in values:
+            raise ValueError(f"Missing prior employment level {key}. Previous cache retained.")
+        matched.append(values[key])
+    frame["level_reference"], frame["prior_jobs"] = zip(*matched)
+
+
+def validate_levels(frame):
+    if not set(LEVEL_COLUMNS).issubset(frame):
+        raise ValueError("This cache predates payroll scaling. Run pull_data.py once.")
+    rows = frame.loc[frame.id.isin(EMPLOYMENT) & frame.status.isin(ACCEPT)]
+    periods = pd.to_datetime(rows.reference).dt.to_period("M")
+    previous = pd.to_datetime(rows.level_reference).dt.to_period("M")
+    if (set(rows.id) != set(EMPLOYMENT) or not rows.level_ticker.eq(rows.id.map(EMPLOYMENT)).all()
+            or not previous.eq(periods - 1).all() or not rows.prior_jobs.gt(0).all()
+            or not rows.prior_jobs.map(math.isfinite).all()):
+        raise ValueError("Review payroll ticker, reference month or prior level. Run pull_data.py.")
+    data = rows.sort_values(["id", "reference"])[["id", "reference", *LEVEL_COLUMNS]]
+    text = data.to_csv(index=False, lineterminator="\n", float_format="%.17g")
+    return hashlib.sha256(text.encode("utf8")).hexdigest()
+
+
 def check_snapshot(frame):
     """Check every accepted input against the reviewed run, without storing data in Git."""
+    level_hash = validate_levels(frame)
     end = frame.attrs["end"]
     if END_DATE != "auto" and end != END_DATE:
         raise ValueError("Cache cutoff differs from END_DATE. Run pull_data.py again.")
@@ -26,20 +77,25 @@ def check_snapshot(frame):
         print(f"Custom cutoff {end}. Snapshot comparison skipped.")
         return
     accepted = frame.loc[frame.status.isin(ACCEPT)].sort_values(["id", "reference"])
-    text = accepted.to_csv(index=False, lineterminator="\n", float_format="%.17g")
+    text = accepted[PRINT_COLUMNS].to_csv(index=False, lineterminator="\n", float_format="%.17g")
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != SNAPSHOT_HASH:
         raise ValueError(
             "The Bloomberg records differ from the reviewed snapshot. Check release dates, "
             "vintages and entitlements. No output was overwritten. To run fresh data, "
             "set END_DATE to 'auto' and rerun both scripts after the snapshot date."
         )
-    print(f"PASS {len(accepted):,} accepted Bloomberg records match the {end} snapshot.")
+    if level_hash != LEVEL_HASH:
+        raise ValueError("Revised payroll levels differ from the reference snapshot. "
+                         "Use the original cache to reproduce it or choose a later END_DATE.")
+    print(f"PASS {len(accepted):,} first prints and all payroll denominators match {end}.")
 
 
 def universe():
     items = pd.read_csv(ROOT / "series.csv", keep_default_na=False).set_index("id")
     if not items.index.is_unique or len(items) != 36 or not items.ticker.is_unique:
         raise ValueError("Expected 36 distinct US ECSU inputs.")
+    if set(items.index[items["transform"].eq("Payroll %")]) != set(EMPLOYMENT):
+        raise ValueError("Check the three Payroll % rows in series.csv.")
     return items
 
 
@@ -226,13 +282,18 @@ def pull():
                             continue
                         rows.append(row)
                 print(f"Received {len(tickers)} series at {stage or 'default'} stage.", flush=True)
-    frame = pd.DataFrame(rows, columns=["id", "reference", "published", "value", "stage", "status"])
+        prior_start = (date.fromisoformat(FETCH_START) - timedelta(days=1)).isoformat()
+        levels, errors = api.fetch(list(EMPLOYMENT.values()), ["PX_LAST"], {}, prior_start, end)
+        if errors:
+            raise RuntimeError(f"Employment levels unavailable. Previous cache retained. {errors}")
+    frame = pd.DataFrame(rows, columns=PRINT_COLUMNS[:-1])
     frame["ticker"] = frame.id.map(items.ticker)
     frame = frame.sort_values(["id", "reference"]).reset_index(drop=True)
     live = frame[frame.status.isin(ACCEPT)]
     if set(live.id) != set(items.index) or live.duplicated(["id","reference"]).any():
         raise RuntimeError("Missing or duplicate first prints. Previous cache retained.")
-    frame.attrs = {"end": end, "field": "ACTUAL_RELEASE", "start": FETCH_START}
+    add_payroll_levels(frame, levels)
+    frame.attrs = {"end": end, "field": "ACTUAL_RELEASE", "start": FETCH_START, "level_field": "PX_LAST"}
     check_snapshot(frame)
     CACHE.parent.mkdir(exist_ok=True)
     temp = CACHE.with_suffix(".partial")
