@@ -7,7 +7,7 @@ import pandas as pd
 import xlsxwriter
 from xlsxwriter.utility import xl_col_to_name
 
-from pull_data import ACCEPT, CACHE, ROOT, check_snapshot, universe
+from pull_data import ACCEPT, BENCHMARK, BENCHMARK_CACHE, CACHE, ROOT, check_snapshot, universe
 
 # Change these settings here and rerun main.py. No new pull is needed.
 START = "2006-01-01"
@@ -189,10 +189,27 @@ def input_description(info):
     raise ValueError(rule)
 
 
+def load_benchmark(dates):
+    """Align actual Bloomberg dates only. Blank dates stay blank in Daily."""
+    if not BENCHMARK_CACHE.exists():
+        raise FileNotFoundError("Run python pull_data.py --benchmark-only before building the charts.")
+    quotes = pd.read_parquet(BENCHMARK_CACHE)
+    if (quotes.attrs.get("ticker") != BENCHMARK or quotes.attrs.get("field") != "PX_LAST"
+            or quotes.attrs.get("end") != dates[-1].date().isoformat()
+            or not quotes.date.is_unique or not np.isfinite(quotes.PX_LAST).all()):
+        raise ValueError("Benchmark cache mismatch. Run python pull_data.py --benchmark-only.")
+    return quotes.set_index("date").PX_LAST.reindex(dates)
+
+
 def write_excel(path, raw):
     items, frames, daily, held, links = raw
     if not items.indicator.str.casefold().is_unique:
         raise ValueError("Indicator names must be unique for the Excel sign lookup.")
+    benchmark = load_benchmark(daily.index)
+    start = daily.index.searchsorted(pd.Timestamp(CHART_START))
+    three_start = max(start, daily.index.get_loc(daily.three.first_valid_index()))
+    if three_start >= len(daily)-1 or benchmark.iloc[three_start:].count() < 2:
+        raise ValueError("Check CHART_START and Bloomberg index coverage for the overlay.")
     component_start = 5
     component_end = component_start + len(items) - 1
     book = xlsxwriter.Workbook(str(path), {"tmpdir": str(path.parent), "strings_to_urls": False})
@@ -206,7 +223,6 @@ def write_excel(path, raw):
     title = fmt(font_size=17, bold=True, font_color="white", bg_color=NAVY, indent=1)
     note = fmt(bg_color="#EAF3F5", text_wrap=True, indent=1)
     body = fmt(text_wrap=True, indent=1)
-    section = fmt(bg_color=TEAL, bold=True, font_color="white", indent=1)
     link = fmt(font_color=BLUE, underline=1, indent=1, text_wrap=True)
     colheads = [fmt(bg_color=color, font_color="white", align="center", text_wrap=True, bold=True)
                 for color in (NAVY, TEAL, GOLD)]
@@ -248,8 +264,6 @@ def write_excel(path, raw):
         sheet.merge_range(1, 0, 1, limit-1, caption, note)
         sheet.set_row(1, 30)
         for j, tab in destinations:
-            if sheet == summary:
-                sheet.merge_range(2,j,2,j+1,"",link)
             sheet.write_url(2, j, f"internal:'{tab}'!A1", link, tab + " →")
         sheet.set_row(2, 23)
         for j, w in enumerate(widths):
@@ -265,13 +279,15 @@ def write_excel(path, raw):
     last = daily.index[-1]
     window = f"{HISTORY_YEARS*12} monthly or {HISTORY_YEARS*52} weekly"
     stale_col = component_end + 1
+    benchmark_col = stale_col + 1
     setup(days, "02    /    Daily scores",
-          "Each indicator keeps its last score between releases. The last column counts stale scores still included.",
-          ["Date", "Daily Z", "3M average Z", "Live inputs", "Updates", *items.indicator, "Stale scores held"],
-          [17, 19, 18, 14, 14] + [22]*len(items) + [16], 3, {1:1, 2:2}, 7,
+          "Each indicator holds its last score. Column AQ shows Bloomberg observations only and has no weight in the score.",
+          ["Date", "Daily Z", "3M average Z", "Live inputs", "Updates", *items.indicator, "Stale scores held",
+           f"Bloomberg ECO US Surprise Index\n{BENCHMARK}  /  PX_LAST"],
+          [17, 19, 18, 14, 14] + [22]*len(items) + [16, 32], 3, {1:1, 2:2, benchmark_col:2}, 7,
           [(0,"Summary"), (1,"Data Quality"), (2,"Raw")])
     days.set_row(4, 60)
-    days.autofilter(4, 0, end-1, stale_col)
+    days.autofilter(4, 0, end-1, benchmark_col)
     days.print_area(f"A1:E{end}")
 
     setup(quality, "03    /    Data Quality     •     Release coverage and calculations",
@@ -408,97 +424,65 @@ def write_excel(path, raw):
         put(days,n,3,point.live,"0",f"COUNT({span})")
         put(days,n,4,point.updates,"0")
         put(days,n,stale_col,point.stale,"0",kind="warn" if point.stale else "plain")
+        put(days,n,benchmark_col,benchmark.iat[h],NUM,kind="source")
         for j, target in enumerate(refs[h]):
             if np.isfinite(target):
                 put(days,n,component_start+j,matrix[h,j],NUM,f"Raw!M{int(target)}")
 
-    setup(summary, "01    /    US economic activity     •     Raw score",
-          f"{last:%d %B %Y}     /     {len(items)} US indicators. Each release is measured against its own history.",
-          [], [14]*12, 0, {}, 12, [(0,"Daily"),(2,"Data Quality"),(4,"Raw")])
-    summary.set_zoom(80)
-    summary.set_portrait()
+    # Summary contains just the two native Excel charts.
+    summary.hide_gridlines(2)
+    summary.set_tab_color(TEAL)
+    summary.set_zoom(85)
+    summary.set_landscape()
     summary.set_paper(9)
-    summary.fit_to_pages(1,1)
+    summary.set_margins(.25, .25, .25, .25)
+    summary.set_column("A:L", 14)
+    summary.set_default_row(18)
+    summary.fit_to_pages(1, 1)
     summary.center_horizontally()
+    summary.print_area("A1:L36")
 
-    def tile(row, left, width, value, st, expr=None):
-        summary.merge_range(row-1,left,row-1,left+width-1,"",st)
-        if expr is None:
-            summary.write(row-1,left,value,st)
-        else:
-            summary.write_formula(row-1,left,"="+expr,st,float(value))
-
-    stats = [("Daily average Z","B",daily.avg,TEAL), ("3M average Z","C",daily.three,GOLD),
-             ("Active indicators","D",daily.live,NAVY), ("Updates today","E",daily.updates,NAVY)]
-    for j, (label, col, series, color) in enumerate(stats):
-        tile(4,3*j,3,label,colheads[[1,2,0,0][j]])
-        box = fmt(font_size=15,bold=True,align="center",bg_color="#F1F6F7",
-                  font_color=color,num_format="0.0000;-0.0000;0.0000" if j<2 else "0")
-        tile(5,3*j,3,series.iat[-1],box,f"Daily!{col}{end}")
-    summary.set_row(4,30)
-    summary.merge_range("A6:L6", "Each active indicator has one vote. Daily scores and three-month averages are plotted at their full values.",note)
-    summary.set_row(5,24)
-
-    def plot(start, anchor, title_text, is_daily):
+    def plot(first, anchor, overlay=False):
         chart = book.add_chart({"type":"line"})
-        dates = daily.index[start:]
-        colno = 1 if is_daily else 2
-        series = daily.avg if is_daily else daily.three
-        chart.add_series({"name":"Daily Z" if is_daily else "3M average Z",
-                          "categories":["Daily", FIRST+start-1, 0, end-1, 0],
-                          "values":["Daily", FIRST+start-1, colno, end-1, colno],
-                          "categories_data":(dates - pd.Timestamp("1899-12-30")).days.tolist(),
-                          "values_data":series.iloc[start:].tolist(),
-                          "line":{"color":TEAL if is_daily else GOLD,"width":1.8}})
-        chart.set_title({"name":title_text, "name_font":{"name":"Calibri","size":13,"color":NAVY}})
-        # Only the tick labels are spaced out. Both series keep every calendar day.
-        chart.set_x_axis({"date_axis":True,"num_format":"yyyy",
-                          "major_unit":2,"major_unit_type":"years",
-                          "label_position":"low","num_font":{"size":9},"line":{"color":"#91A9B6"}})
+        dates = daily.index[first:]
+        categories = ["Daily", FIRST+first-1, 0, end-1, 0]
+        serials = (dates - pd.Timestamp("1899-12-30")).days.tolist()
+
+        def line(label, col, data, color, width):
+            chart.add_series({
+                "name":label, "categories":categories, "categories_data":serials,
+                "values":["Daily", FIRST+first-1, col, end-1, col],
+                "values_data":[None if pd.isna(v) else float(v) for v in data.iloc[first:]],
+                "line":{"color":color, "width":width},
+            })
+
+        if overlay:
+            # Share a zero line. The two unscaled series have comparable typical ranges.
+            line(f"Bloomberg ECO US Surprise Index  /  {BENCHMARK}", benchmark_col,
+                 benchmark, GOLD, 1.15)
+            line("Three-month average Z", 2, daily.three, TEAL, 1.8)
+            chart.show_blanks_as("span")
+            chart.set_legend({"position":"bottom", "font":{"name":"Calibri", "size":11}})
+            heading = "US activity and Bloomberg economic surprises"
+        else:
+            line("Daily average Z", 1, daily.avg, TEAL, 1.8)
+            chart.set_legend({"none":True})
+            heading = "US economic activity   /   Daily average Z"
+        chart.set_title({"name":heading, "name_font":{"name":"Calibri","size":14,"color":NAVY}})
+        chart.set_x_axis({"date_axis":True, "num_format":"yyyy",
+                          "major_unit":2, "major_unit_type":"years",
+                          "label_position":"low", "num_font":{"size":10}, "line":{"color":"#91A9B6"}})
         chart.set_y_axis({"num_format":"0.0", "major_gridlines":{"visible":True,
-                          "line":{"color":"#DBE6EA"}},"num_font":{"size":10},"label_position":"low"})
-        chart.set_legend({"none":True})
+                          "line":{"color":"#DBE6EA"}}, "num_font":{"size":10,"color":NAVY},
+                          "label_position":"low"})
         chart.set_chartarea({"border":{"none":True}})
-        chart.set_plotarea({"layout":{"x":0.07, "y":0.14, "width":0.88, "height":0.74}})
-        chart.set_size({"width":1160, "height":385})
+        chart.set_plotarea({"layout":{"x":0.07, "y":0.13, "width":0.86, "height":0.66 if overlay else 0.74}})
+        chart.set_size({"width":1160, "height":476 if overlay else 350})
         chart.show_hidden_data()
-        summary.insert_chart(anchor,chart,{"x_offset":10})
-    start = daily.index.searchsorted(pd.Timestamp(CHART_START))
-    three_start = max(start, daily.index.get_loc(daily.three.first_valid_index()))
-    if start >= len(daily)-1:
-        raise ValueError("CHART_START is too late.")
-    plot(start, "A8", "Daily average Z    /    Full chart window", True)
-    plot(three_start, "A25", "Three-month average Z    /    Full chart window", False)
-    summary.merge_range("A42:L42","Nonfarm payrolls    /    First reported change scaled by employment",section)
-    for j, heading in enumerate(["Detail","Release date","Growth","Prior mean","Prior SD","Payroll Z"]):
-        tile(43,j*2,2,heading,colheads[0])
-    pay = frames["payroll_change"].iloc[-1]
-    r = int(pay.row)
-    tile(44,0,2,"Raw",link)
-    summary.write_url(43,0,f"internal:Raw!A{r}",link,"Raw →")
-    summary.set_row(43,25)
-    for j, (expr, value, mask) in enumerate([
-            (f"Raw!C{r}",(pay.published-pd.Timestamp("1899-12-30")).days,DATE),
-            ("100*G47/K47",pay.x,RATE), (f"Raw!I{r}",pay["mean"],RATE),
-            (f"Raw!J{r}",pay.sd,RATE), ("(E44-G44)/I44",pay.signed,NUM)],1):
-        if pd.notna(value):
-            tile(44,2*j,2,value,style(44,mask,"score"),expr)
-    summary.merge_range("A46:L46", "Employment in thousands    /    Growth equals the first reported change divided by the average of the prior and implied new employment levels, times 100.", note)
-    summary.set_row(45,24)
-    for j, (label_text, expr, value, mask) in enumerate([
-            ("Prior level", f"Raw!E{r}", pay.prior, "#,##0"), ("First change", f"Raw!D{r}", pay.value, "#,##0"),
-            ("Midpoint", "C47+G47/2", pay.midpoint, "#,##0.0")]):
-        tile(47,j*4,2,label_text,body)
-        tile(47,j*4+2,2,value,style(47,mask,"source"),expr)
-    summary.merge_range("A49:L49","How to read the scores",section)
-    for n, line in enumerate([
-        f"Raw uses the prior {window} valid inputs. The score is the current input minus the historical mean, divided by the sample standard deviation.",
-        "Data Quality shows release coverage and transformations. Payroll growth uses a revised prior employment level for scale. The change is the first reported figure.",
-        "Daily averages the latest signed scores. A release replaces the previous score. The three-month average includes weekends and other quiet days."
-    ],50):
-        summary.merge_range(n-1,0,n-1,11,line,note if n%2==0 else body)
-        summary.set_row(n-1,30)
-    summary.print_area("A1:L52")
+        summary.insert_chart(anchor,chart,{"x_offset":10, "y_offset":5})
+
+    plot(start, "A1")
+    plot(three_start, "A16", overlay=True)
     book.close()
 
 
