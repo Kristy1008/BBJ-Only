@@ -13,7 +13,7 @@ from pull_data import ACCEPT, CACHE, ROOT, check_snapshot, universe
 START = "2006-01-01"
 HISTORY_YEARS = 5
 CHART_START = "2006-01-01"
-OUTPUT = ROOT / "Pair to Pair Comparison.xlsx"
+OUTPUT = ROOT / "US Activity - Raw.xlsx"
 MAX_AGE = {"Monthly": 92, "Weekly": 28}
 FIRST = 6  # Excel row of first record in each detail sheet
 
@@ -373,7 +373,7 @@ def write_excel(path, raw):
             if np.isfinite(target):
                 put(days,n,component_start+j,matrix[h,j],NUM,f"Raw!M{int(target)}")
 
-    setup(summary, "01    /    US economic activity",
+    setup(summary, "01    /    US economic activity     •     Raw score",
           f"{last:%d %B %Y}     /     {len(items)} US indicators. Each release is measured against its own history.",
           [], [14]*12, 0, {}, 12, [(0,"Daily"),(2,"Data Quality"),(4,"Raw")])
     summary.set_zoom(80)
@@ -470,7 +470,7 @@ def main():
         write_excel(path, raw)
         path.replace(OUTPUT)
     print("Raw", raw[2].iloc[[-1]].to_string(), sep="\n")
-    print(f"Saved {OUTPUT}")
+    print(f"Raw score workbook saved to {OUTPUT}")
 
 
 if __name__ == "__main__":
