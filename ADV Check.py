@@ -25,7 +25,7 @@ def read_sedols(path):
                 value = int(value)
             code = str(value).strip().upper()
             if not code or (not codes and code.replace("_", " ") in
-                            {"SEDOL", "SEDOLS", "SEDOL CODE", "SEDOL ID", "ID SEDOL1", "SEDOL1"}):
+                            {"SEDOL", "CEDOL", "SEDOLS", "SEDOL CODE", "SEDOL ID", "ID SEDOL1", "SEDOL1"}):
                 continue
             # Excel drops leading zeros when SEDOLs are stored as numbers.
             codes.append(code.zfill(7) if code.isdigit() else code)
@@ -54,6 +54,37 @@ def dollar_adv(rows):
             return None
         amounts.append(value)
     return mean(amounts)
+
+
+def fetch_tickers(session, service, batch):
+    req = service.createRequest("ReferenceDataRequest")
+    for security in batch:
+        req.append("securities", security)
+    req.append("fields", "TICKER")
+    session.sendRequest(req)
+    tickers = {}
+    deadline = monotonic() + 60
+    while monotonic() < deadline:
+        event = session.nextEvent(1000)
+        if event.eventType() not in (blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE):
+            continue
+        for msg in event:
+            reply = msg.toPy()
+            if reply.get("responseError"):
+                raise RuntimeError(reply["responseError"])
+            for data in reply["securityData"]:
+                security = data.get("security")
+                if security not in batch:
+                    index = data.get("sequenceNumber", -1)
+                    if not 0 <= index < len(batch):
+                        raise ValueError("Cannot match Bloomberg ticker to a SEDOL.")
+                    security = batch[index]
+                ticker = data.get("fieldData", {}).get("TICKER")
+                if ticker:
+                    tickers[security] = str(ticker).strip()
+        if event.eventType() == blpapi.Event.RESPONSE:
+            return tickers
+    raise TimeoutError("Bloomberg ticker request timed out.")
 
 
 def fetch(securities):
@@ -101,9 +132,11 @@ def fetch(securities):
                     history[security].extend(data.get("fieldData", []))
                 if event.eventType() == blpapi.Event.RESPONSE:
                     break
+            tickers = fetch_tickers(session, service, batch)
             for security, rows in history.items():
-                result[security] = dollar_adv(rows)
-                if result[security] is None:
+                adv = dollar_adv(rows)
+                result[security] = (adv, tickers.get(security, "N/A"))
+                if adv is None:
                     print(f"{security}: check security, permissions or missing trading history.")
     finally:
         session.stop()
@@ -128,18 +161,20 @@ def main(path):
     book = Workbook()
     sheet = book.active
     sheet.title = "ADV"
-    sheet.append(["SEDOL", "30-Day ADV (USD)"])
+    sheet.append(["SEDOL", "30-Day ADV (USD)", "Ticker"])
     for cell in sheet[1]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="15354B")
     sheet["B1"].comment = Comment("Mean daily USD turnover over the last 30 trading dates through yesterday. Missing turnover uses daily VWAP × shares traded.", "Research")
     for code in codes:
-        value = values.get(identifiers.get(code))
-        sheet.append([code, value if value is not None else "N/A"])
+        value, ticker = values.get(identifiers.get(code), (None, "N/A"))
+        sheet.append([code, value if value is not None else "N/A", ticker])
         sheet.cell(sheet.max_row, 1).data_type = "s"
+        sheet.cell(sheet.max_row, 3).data_type = "s"
         sheet.cell(sheet.max_row, 2).number_format = '"$"#,##0.00'
     sheet.column_dimensions["A"].width = 26
     sheet.column_dimensions["B"].width = 28
+    sheet.column_dimensions["C"].width = 18
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     book.save(output)
