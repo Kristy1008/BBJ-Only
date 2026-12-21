@@ -67,9 +67,50 @@ def validate_levels(frame):
     return hashlib.sha256(text.encode("utf8")).hexdigest()
 
 
+PRIOR_COLUMNS = ["bulletin_reference", "bulletin_published", "bulletin_prior"]
+PRIOR_HASH = "5efeff8bd2ae214eda0ebf85c61a21d945f5932d3fcba5732fd1cd78f168742f"
+
+
+def add_bulletin_priors(frame, pool):
+    """Keep same-day Default permits only as a denominator for a missing prior month."""
+    frame["bulletin_reference"] = None
+    frame["bulletin_published"] = None
+    frame["bulletin_prior"] = float("nan")
+    permits = frame.loc[frame.id.eq("PERMIT") & frame.status.isin(ACCEPT)]
+    months = set(pd.PeriodIndex(permits.reference, freq="M"))
+    for row in permits.itertuples():
+        prev = pd.Period(row.reference, freq="M") - 1
+        if row.stage != "P" or prev in months:
+            continue
+        source = pool.get((row.published, prev))
+        if source is not None:
+            ref, value = source
+            frame.loc[row.Index, PRIOR_COLUMNS] = [ref, row.published, value]
+
+
+def validate_priors(frame):
+    if not set(PRIOR_COLUMNS).issubset(frame):
+        raise ValueError("Refresh the release cache with pull_data.py for same-day permit comparisons.")
+    rows = frame.loc[frame[PRIOR_COLUMNS].notna().any(axis=1)].sort_values("reference")
+    months = pd.to_datetime(rows.reference).dt.to_period("M")
+    prev = pd.to_datetime(rows.bulletin_reference).dt.to_period("M")
+    accepted = frame.loc[frame.id.eq("PERMIT") & frame.status.isin(ACCEPT)]
+    if (rows[PRIOR_COLUMNS].isna().any().any() or not rows.id.eq("PERMIT").all()
+            or not rows.stage.eq("P").all() or not rows.status.isin(ACCEPT).all()
+            or not rows.published.eq(rows.bulletin_published).all()
+            or not prev.eq(months - 1).all()
+            or prev.isin(pd.to_datetime(accepted.reference).dt.to_period("M")).any()
+            or not rows.bulletin_prior.gt(0).all() or not rows.bulletin_prior.map(math.isfinite).all()):
+        raise ValueError("Invalid prior-month permit data. Check reference periods and publication dates.")
+    data = rows[["id", "reference", *PRIOR_COLUMNS]]
+    text = data.to_csv(index=False, lineterminator="\n", float_format="%.17g")
+    return hashlib.sha256(text.encode("utf8")).hexdigest()
+
+
 def check_snapshot(frame):
     """Check every accepted input against the reviewed run, without storing data in Git."""
     level_hash = validate_levels(frame)
+    prior_hash = validate_priors(frame)
     end = frame.attrs["end"]
     if END_DATE != "auto" and end != END_DATE:
         raise ValueError("Cache cutoff differs from END_DATE. Run pull_data.py again.")
@@ -84,10 +125,12 @@ def check_snapshot(frame):
             "vintages and entitlements. No output was overwritten. To run fresh data, "
             "set END_DATE to 'auto' and rerun both scripts after the snapshot date."
         )
+    if prior_hash != PRIOR_HASH:
+        raise ValueError("Same-day permit denominators differ from the reviewed snapshot.")
     if level_hash != LEVEL_HASH:
         raise ValueError("Revised payroll levels differ from the reference snapshot. "
                          "Use the original cache to reproduce it or choose a later END_DATE.")
-    print(f"PASS {len(accepted):,} first prints and all payroll denominators match {end}.")
+    print(f"PASS {len(accepted):,} first prints and all payroll and permit denominators match {end}.")
 
 
 def universe():
@@ -248,7 +291,7 @@ def reconcile(key, periods, releases, stage, end):
         for ref in refs:
             status = basis
             if (key == "HSN1F" and ref[:7] == "2013-09") or (
-                key == "PERMIT" and ref[:7] in {"2025-09", "2025-11", "2026-02"}):
+                key == "PERMIT" and stage == "P" and ref[:7] in {"2025-09", "2025-11", "2026-02"}):
                 status = "Revised"
             yield [key, ref, day, periods[ref]["ACTUAL_RELEASE"], stage or "Default", status]
 
@@ -262,6 +305,7 @@ def pull():
     upper = str((pd.Timestamp(end) + pd.offsets.MonthEnd(0)).date())
     items = universe()
     rows = []
+    permit_priors = {}
     with Desktop() as api:
         for stage in ("", "P"):
             jobs = items.loc[(items.stage == stage) | ((stage == "") & items.preliminary_from.ne(""))]
@@ -279,6 +323,10 @@ def pull():
                     for row in reconcile(key, by_date(periods[info.ticker]),
                                          by_date(by_release[info.ticker]), stage, end):
                         if info.preliminary_from and (row[2] >= info.preliminary_from) != bool(stage):
+                            # Default may carry the earlier month on the preliminary release day.
+                            # Require its own release-date match before using it as a denominator.
+                            if key == "PERMIT" and not stage and row[5] == "Matched":
+                                permit_priors[(row[2], pd.Period(row[1], freq="M"))] = (row[1], row[3])
                             continue
                         rows.append(row)
                 print(f"Received {len(tickers)} series at {stage or 'default'} stage.", flush=True)
@@ -293,6 +341,7 @@ def pull():
     if set(live.id) != set(items.index) or live.duplicated(["id","reference"]).any():
         raise RuntimeError("Missing or duplicate first prints. Previous cache retained.")
     add_payroll_levels(frame, levels)
+    add_bulletin_priors(frame, permit_priors)
     frame.attrs = {"end": end, "field": "ACTUAL_RELEASE", "start": FETCH_START, "level_field": "PX_LAST"}
     check_snapshot(frame)
     CACHE.parent.mkdir(exist_ok=True)

@@ -18,15 +18,36 @@ MAX_AGE = {"Monthly": 92, "Weekly": 28}
 FIRST = 6  # Excel row of first record in each detail sheet
 
 
-def transform(series, rule, periods):
-    """One economic change per print. A missing period invalidates a level comparison."""
+def transform(f, rule, periods):
+    """Use a verified prior from this bulletin before comparing across a gap."""
+    f["prior_source"] = ""
+    f["prior_reference"] = pd.NaT
+    f["span"] = np.nan
     if rule in ("Reported", "Diffusion"):
-        return series, series * np.nan
-    prior = series.shift().where(np.r_[False, np.diff(periods.asi8) == 1])
+        return f.value, f.value * np.nan
+    span = pd.Series(periods.asi8, index=f.index).diff()
+    # A single delayed release still updates the score. With multiple periods,
+    # keep the adjacent-period rule to avoid counting an earlier period twice.
+    single = ~f.published.duplicated(keep=False) & f.status.ne("Joint")
+    use_previous = span.eq(1) | (span.gt(1) & single)
+    prior = f.value.shift().where(use_previous)
+    f["prior_reference"] = f.reference.shift().where(use_previous)
+    f["span"] = span.where(use_previous)
+    f.loc[use_previous, "prior_source"] = "Prior print"
+    f.loc[span.gt(1) & single, "prior_source"] = "Prior print across gap"
+    # The earlier month can be present under Default on the very same day.
+    # This verified basis is never a separate event or a new score.
+    if "bulletin_prior" in f:
+        same_day = f.bulletin_prior.notna()
+        if same_day.any():
+            prior = prior.mask(same_day, f.bulletin_prior)
+            f.loc[same_day, "prior_reference"] = pd.to_datetime(f.loc[same_day, "bulletin_reference"])
+            f.loc[same_day, "span"] = 1
+            f.loc[same_day, "prior_source"] = "Same-day Default"
     if rule == "Growth":
-        return 100 * (series / prior.replace(0, np.nan) - 1), prior
+        return 100 * (f.value / prior.replace(0, np.nan) - 1), prior
     if rule == "Difference":
-        return series - prior, prior
+        return f.value - prior, prior
     raise ValueError(rule)
 
 
@@ -43,12 +64,15 @@ def release_scores(records, info):
         # Use the prior BLS level plus half the first reported change.
         # No revised change or current-month employment level enters the numerator.
         f["prior"] = f.prior_jobs
+        f["prior_source"] = "Revised payroll level"
+        f["prior_reference"] = f.level_reference
+        f["span"] = 1
         f["midpoint"] = f.prior + f.value / 2
         if not f.midpoint.gt(0).all():
             raise ValueError(f"Invalid payroll denominator for {info.name}")
         f["x"] = 100 * f.value / f.midpoint
     else:
-        f["x"], f["prior"] = transform(f.value, info["transform"], periods)
+        f["x"], f["prior"] = transform(f, info["transform"], periods)
     window = HISTORY_YEARS * (52 if weekly else 12)
     # Store the row bounds so Excel can show the same simple ranges as Python.
     stats = []
@@ -76,25 +100,24 @@ def release_scores(records, info):
 def daily_scores(frames, items, dates):
     """One equal vote per active indicator. Replacement only, no accumulation."""
     # Use a shared calendar including pre-start releases to initialize the first day.
-    last, rows, age_limit = {}, {}, {}
+    last, rows = {}, {}
     for k, f in frames.items():
         updates = f.dropna(subset=["signed"]).drop_duplicates("published", keep="last")
         last[k] = updates.set_index("published").signed
         rows[k] = updates.set_index("published").row
-        age_limit[k] = MAX_AGE[items.at[k, "frequency"]]
     events = pd.DataFrame(last).sort_index()
     addresses = pd.DataFrame(rows).reindex(events.index)
     clock = events.index.union(dates).sort_values()
-    # Retire stale inputs only on a day with fresh scores. Quiet days hold exactly.
-    update_clock = pd.Series(events.index, index=events.index).reindex(clock).ffill()
-    held = events.reindex(clock).ffill()
-    for k in frames:
-        observed = update_clock.where(events[k].reindex(clock).notna()).ffill()
-        stale = (update_clock - observed).dt.days > age_limit[k]
-        held.loc[stale, k] = np.nan
-    held = held.loc[dates]
-    links = addresses.reindex(clock).ffill().loc[dates].where(held.notna())
+    # Age is a disclosure only. A score stays live until the next valid print.
+    held = events.reindex(clock).ffill().loc[dates]
+    links = addresses.reindex(clock).ffill().loc[dates]
     daily = pd.DataFrame(index=dates)
+    daily["stale"] = 0
+    for k in frames:
+        released = events[k].dropna().index
+        last_day = pd.Series(released, index=released).reindex(dates, method="ffill")
+        age = (dates.to_series() - last_day).dt.days
+        daily["stale"] += age.gt(MAX_AGE[items.at[k, "frequency"]]).astype(int)
     daily["avg"] = held.mean(axis=1)
     daily["live"] = held.count(axis=1)
     daily["updates"] = events.reindex(dates).count(axis=1)
@@ -155,12 +178,12 @@ def input_description(info):
     if rule == "Diffusion":
         return "Index level", "Use the published index level"
     if rule == "Growth":
-        return "Monthly % change", "100 × (this month ÷ last month − 1)"
+        return "Percent change", "100 × (current ÷ prior − 1)"
     if rule == "Difference":
         if info.frequency == "Weekly":
-            return "Difference", "This week − last week (thousands)"
+            return "Difference", "Current − prior (thousands)"
         unit = "percentage points" if info.unit == "%" else "index points"
-        return "Difference", f"This month − last month ({unit})"
+        return "Difference", f"Current − prior ({unit})"
     if rule == "Payroll %":
         return "Payroll growth", "100 × change ÷ midpoint employment"
     raise ValueError(rule)
@@ -241,24 +264,25 @@ def write_excel(path, raw):
     end = FIRST + len(daily) - 1
     last = daily.index[-1]
     window = f"{HISTORY_YEARS*12} monthly or {HISTORY_YEARS*52} weekly"
+    stale_col = component_end + 1
     setup(days, "02    /    Daily scores",
-          "Each active series has one vote. The three-month average includes quiet days. Scroll right for the individual scores.",
-          ["Date", "Daily Z", "3M average Z", "Live inputs", "Updates", *items.indicator],
-          [17, 19, 18, 14, 14] + [22]*len(items), 3, {1:1, 2:2}, 7,
+          "Each indicator keeps its last score between releases. The last column counts stale scores still included.",
+          ["Date", "Daily Z", "3M average Z", "Live inputs", "Updates", *items.indicator, "Stale scores held"],
+          [17, 19, 18, 14, 14] + [22]*len(items) + [16], 3, {1:1, 2:2}, 7,
           [(0,"Summary"), (1,"Data Quality"), (2,"Raw")])
     days.set_row(4, 60)
-    days.autofilter(4, 0, end-1, component_end)
+    days.autofilter(4, 0, end-1, stale_col)
     days.print_area(f"A1:E{end}")
 
     setup(quality, "03    /    Data Quality     •     Release coverage and calculations",
           f"Bloomberg through {last:%d %b %Y}. Dates cover accepted releases including warm-up history. Click an indicator to inspect its latest release.",
           ["Indicator → Raw", "Bloomberg ticker", "Frequency", "First release date", "Last release date",
            "Initial value used?", "Treatment", "Input to historical Z-score", "Z sign", "Print unit",
-           "First Z date", "Latest live Z", "Accepted prints", "Missing periods since first print", "Revised scale (PX_LAST)"],
-          [37,21,13,16,16,19,20,35,10,16,16,14,12,29,22], 1, {5:1,6:1,11:1,14:2}, 12,
+           "First Z date", "Latest live Z", "Accepted prints", "Missing standalone prints", "Revised scale (PX_LAST)", "Same-day prior months", "Score status"],
+          [37,21,13,16,16,19,20,35,10,16,16,14,12,29,22,24,18], 1, {5:1,6:1,11:1,14:2}, 12,
           [(0,"Summary"), (1,"Daily"), (2,"Raw")])
     bottom = FIRST + len(items) - 1
-    quality.autofilter(4, 0, bottom-1, 14)
+    quality.autofilter(4, 0, bottom-1, 16)
     quality.set_paper(8)
     quality.fit_to_pages(1, 1)
     for pos, (key, info) in enumerate(items.iterrows()):
@@ -291,28 +315,35 @@ def write_excel(path, raw):
         gaps = ", ".join(str(p.end_time.date()) if info.frequency=="Weekly" else str(p) for p in missing)
         put(quality,i,13,gaps or "None",kind="wrap")
         put(quality,i,14,f.level_ticker.iat[0] if info["transform"]=="Payroll %" else "—",kind="warn")
+        fallback = f.loc[f.prior_source.eq("Same-day Default"), "prior_reference"]
+        put(quality,i,15,", ".join(fallback.dt.strftime("%Y-%m")) or "—",kind="wrap")
+        active = f.loc[f.signed.notna(), "published"].iloc[-1]
+        age = (last - active).days
+        stale = age > MAX_AGE[info.frequency]
+        put(quality,i,16,f"{'Stale' if stale else 'Live'} · {age} days",kind="warn" if stale else "plain")
         quality.set_row(i-1, max(34, 15*((len(gaps)+20)//21)))
     notes = [
         "Release dates and first values    /    ACTUAL_RELEASE with ECO_RELEASE_DT. We check a second request by release date. For joint bulletins the latest period confirms the date. Known revised prints are excluded.",
         "Employment    /    The midpoint averages the prior level and the implied new level. Only the prior level uses revised PX_LAST. ADP uses BLS private payrolls as a proxy. All employment figures use thousands of jobs.",
-        "Timing    /    Differences and percentage changes require adjacent periods. Weekly gaps show week-ending Fridays. First Z date includes pre-start history. Unemployment and both claims series have their Z sign reversed.",
-        "Daily rule    /    The latest valid score replaces its predecessor. Monthly scores older than 92 days and weekly scores older than 28 days expire at the next score update. All active scores have equal weight.",
+        "Prior values    /    A missing preliminary permit level can use the same bulletin’s verified Default figure as the denominator only. Otherwise a single delayed print uses the last available print. See Raw columns U–W for the span.",
+        "Daily rule    /    Hold the latest valid score until replaced. After 92 days for monthly data or 28 days for weekly data, flag the score as stale and keep its weight. Only the latest valid period in each bulletin updates Daily.",
     ]
     for i, line in enumerate(notes, bottom+1):
-        quality.merge_range(i-1,0,i-1,14,line,note if i%2 else body)
+        quality.merge_range(i-1,0,i-1,16,line,note if i%2 else body)
         quality.set_row(i-1,25)
-    quality.print_area(f"A1:O{bottom+len(notes)}")
+    quality.print_area(f"A1:Q{bottom+len(notes)}")
 
     setup(prints, "04    /    Raw     •     Release calculations",
           f"Each score uses {window} valid inputs published before the current bulletin. Column G supplies the rolling history.",
           ["Indicator", "Reference period", "Actual release date", "First value", "Prior value¹",
            "Rule", "Input x", "Prior count", "Prior mean", "Sample SD", "Z before sign", "Sign", "Signed Z",
            "Stage", "Date check", "Use in daily series", "Implied jobs (000s)",
-           "Employment scale | PX_LAST", "Prior level reference", "Midpoint jobs (000s)"],
-          [37,16,16,15,15,15,15,11,14,14,13,9,14,13,14,23,18,23,17,19],
+           "Employment scale | PX_LAST", "Prior level reference", "Midpoint jobs (000s)",
+           "Prior source", "Prior reference period", "Span (months or weeks)"],
+          [37,16,16,15,15,15,15,11,14,14,13,9,14,13,14,23,18,23,17,19,26,18,15],
           3, {6:1,10:1,12:1}, 13, [(0,"Summary"),(1,"Daily"),(2,"Data Quality")])
-    prints.merge_range("D3:M3", "¹ For payrolls, E holds the revised prior level. Q–T explain the midpoint. Other changes use adjacent first prints.", body)
-    prints.autofilter(4, 0, sum(map(len,frames.values()))+FIRST-2, 19)
+    prints.merge_range("D3:M3", "¹ For payrolls, E holds the revised prior level. Q–T explain the midpoint. U–W show the source and period of each comparison.", body)
+    prints.autofilter(4, 0, sum(map(len,frames.values()))+FIRST-2, 22)
     # Match by indicator name so sorting Data Quality never changes score directions.
     names = f"'Data Quality'!$A${FIRST}:$A${bottom}"
     signs = f"'Data Quality'!$I${FIRST}:$I${bottom}"
@@ -329,6 +360,10 @@ def write_excel(path, raw):
             put(prints,n,2,r.published,DATE,kind="source")
             put(prints,n,3,r.value,"#,##0.000",None, "source")
             put(prints,n,5,rule)
+            if r.prior_source:
+                put(prints,n,20,r.prior_source,kind="warn" if r.prior_source != "Prior print" else "plain")
+                put(prints,n,21,r.prior_reference,DATE)
+                put(prints,n,22,r.span,"0")
             if rule == "Payroll %":
                 put(prints,n,4,r.prior,"#,##0",None,"source")
                 put(prints,n,16,r.prior+r.value,"#,##0",f"E{n}+D{n}")
@@ -337,7 +372,10 @@ def write_excel(path, raw):
                 put(prints,n,19,r.midpoint,"#,##0.0",f"AVERAGE(E{n},Q{n})")
                 put(prints,n,6,r.x,RATE,f"100*D{n}/T{n}")
             else:
-                put(prints,n,4,r.prior,"#,##0.000",f"D{n-1}")
+                if r.prior_source == "Same-day Default":
+                    put(prints,n,4,r.prior,"#,##0.000",kind="warn")
+                else:
+                    put(prints,n,4,r.prior,"#,##0.000",f"D{n-1}")
                 expression = {"Growth":f"100*(D{n}/E{n}-1)", "Difference":f"D{n}-E{n}"}.get(rule, f"D{n}")
                 put(prints,n,6,r.x,NUM,expression)
             if r.n:
@@ -354,7 +392,7 @@ def write_excel(path, raw):
             put(prints,n,14,r.status)
             state = "Update"
             if pd.isna(r.x):
-                state = "No adjacent prior"
+                state = "No usable prior"
             elif pd.isna(r.signed):
                 state = "Warm-up" if r.n < HISTORY_YEARS*(52 if info.frequency=="Weekly" else 12) else "Zero SD"
             elif n < latest and f.published.iat[r.Index+1] == r.published:
@@ -369,6 +407,7 @@ def write_excel(path, raw):
         put(days,n,2,point.three,NUM,f"AVERAGE(B{FIRST+point.first}:B{n})","ma")
         put(days,n,3,point.live,"0",f"COUNT({span})")
         put(days,n,4,point.updates,"0")
+        put(days,n,stale_col,point.stale,"0",kind="warn" if point.stale else "plain")
         for j, target in enumerate(refs[h]):
             if np.isfinite(target):
                 put(days,n,component_start+j,matrix[h,j],NUM,f"Raw!M{int(target)}")
