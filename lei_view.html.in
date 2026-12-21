@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>US activity | LEI-style vs Average Z</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#15354b;font:14px/1.5 "Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1380px;margin:auto;padding:25px 4% 50px}
+h1,h2,p{margin:0}h1{font-weight:620;font-size:32px;letter-spacing:-1px}h2{font-size:19px;letter-spacing:-.3px}
+header,.row,nav{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+small{font-size:12px;color:#50697a}b{font-weight:620}header small{letter-spacing:1.6px;font-weight:650}
+nav{margin:22px 0 12px}.row{justify-content:flex-start;gap:7px}
+button,input{background:white;color:inherit;border:1px solid #cad7df;border-radius:5px;padding:7px 11px;font:inherit;cursor:pointer}
+button:hover{border-color:#007875}button.on{color:white;background:#15354b;border-color:#15354b}input{padding:5px 9px}
+section,details{background:white;border:1px solid #dce5e9;border-radius:10px;margin-bottom:14px;padding:17px 21px}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.cards section{padding:13px 17px}
+strong{font-size:26px;font-weight:620;display:block;line-height:1.4}.z{color:#007875}.l{color:#b84c15}
+.chart{height:310px}.legend{display:flex;gap:18px;align-items:center;font-weight:600}
+.legend span:before{content:"";display:inline-block;width:21px;border-top:3px solid;vertical-align:middle;margin-right:6px}
+p{color:#536a79}summary{font-weight:600;cursor:pointer}details p{margin-top:9px}a{color:#007875}
+.scroll{overflow:auto;max-height:570px;margin-top:14px}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:13px}
+td,th{text-align:right;padding:8px 10px;border-bottom:1px solid #edf1f3}th{position:sticky;top:0;background:#eaf1f5}
+td:first-child,th:first-child,th:last-child,td:last-child{text-align:left}tr:hover{background:#f0f7f7}
+td small{display:block}tfoot{background:#eaf1f5;font-weight:650}#asof{margin-left:auto}
+@media(max-width:750px){.cards{grid-template-columns:1fr 1fr}h1{font-size:25px}main{padding:14px}section{padding:10px}.chart{height:270px}#asof{margin-left:0}}
+</style><script>@@PLOT@@</script></head>
+<body><main>
+<header><div><small>US ECONOMIC ACTIVITY &nbsp; / &nbsp; 36 BLOOMBERG RELEASE SERIES</small>
+<h1>US activity and acceleration</h1></div><div class="legend"><span class="z">Average Z</span><span class="l">LEI-style</span></div></header>
+<p>Compare scores and release-to-release changes for the same 36 indicators. <a href="#momentum">Jump to acceleration ↓</a></p>
+<nav><div class="row" id="ranges"><button>1Y</button><button>3Y</button><button>5Y</button><button>10Y</button><button>Full history</button></div>
+<div class="row"><input id="from" type="date" aria-label="Start date"> to <input id="to" type="date" aria-label="End date"></div></nav>
+<div class="cards">
+<section><b class="z">Average Z</b><strong id="z" class="z"></strong><small id="z3"></small></section>
+<section><b class="l">LEI-style</b><strong id="l" class="l"></strong><small id="l3"></small></section>
+<section><b>Daily correlation</b><strong id="cor"></strong><small id="n"></small></section>
+<section><b>3M correlation</b><strong id="cor3"></strong><small id="n3"></small></section>
+</div>
+<section><header><h2>Daily scores</h2><small>Hover to compare values. Click a date to inspect the inputs below.</small>
+<label><input type="checkbox" id="fullScale"> Full scale</label></header>
+<small id="scaleNote"></small><div id="chart" class="chart"></div>
+<header><h2>Trailing three-month averages</h2><small>Calendar days including weekends • Full windows only</small></header><div id="ma" class="chart"></div>
+<header><h2>3M Average Z vs Bloomberg US Economic Surprise Index</h2><div class="legend"><span class="z">3M Average Z</span><span style="color:#4852a4">ECSURPUS Index</span></div></header>
+<small>Correlation &nbsp;<b id="bbgZCorr"></b> &nbsp; • &nbsp; <span id="bbgZCount"></span> &nbsp; • &nbsp; Daily Bloomberg PX_LAST. The line connects available quotes.</small>
+<div class="chart" id="bbgZ"></div>
+<p>Scores and correlations include all available observations in the selected range. Daily history begins on @@START@@. The first complete three-month window ends on @@THREE@@. All 36 scores are live from @@FULL@@.</p></section>
+<header id="momentum"><h2>Acceleration and deceleration</h2><div class="legend"><span class="z">Average ΔZ</span><span class="l">LEI-style change</span></div></header>
+<p style="margin:4px 0 14px">A positive reading means momentum improved on balance. The change for each indicator updates on its release day and holds until replaced.</p>
+<div class="cards">
+<section><b class="z">Average ΔZ</b><strong class="z" id="az"></strong><small id="az3"></small></section>
+<section><b class="l">LEI-style change</b><strong class="l" id="ax"></strong><small id="ax3"></small></section>
+<section><b>Daily correlation</b><strong id="acor"></strong><small id="an"></small></section>
+<section><b>3M correlation</b><strong id="acor3"></strong><small id="an3"></small></section>
+</div>
+<section><header><h2>Daily acceleration</h2><small>Click a date to inspect the changes below.</small>
+<label><input id="accScale" type="checkbox"> Full scale</label></header>
+<small id="accNote"></small><div id="change" class="chart"></div>
+<header><h2>Acceleration • Trailing three-month averages</h2><small>Same dates as the score charts</small></header>
+<div id="change3" class="chart"></div>
+<header><h2>3M Average ΔZ vs Bloomberg US Economic Surprise Index</h2><div class="legend"><span class="z">3M Average ΔZ</span><span style="color:#4852a4">ECSURPUS Index</span></div></header>
+<small>Correlation &nbsp;<b id="bbgChangeCorr"></b> &nbsp; • &nbsp; <span id="bbgChangeCount"></span> &nbsp; • &nbsp; Daily Bloomberg PX_LAST. The line connects available quotes.</small>
+<div class="chart" id="bbgChange"></div></section>
+<details><summary>How to read the two scores</summary>
+<p><b>Average Z.</b> Each signed Z-score compares the release input with its preceding 60 monthly or 260 weekly observations. Each active indicator receives one equal vote.</p>
+<p><b>LEI-style.</b> For each active input x, divide 1 / SD(x) by the sum of all active inverse SDs. Multiply the signed input by this weight and sum. We stop before trend adjustment, chaining and rebasing. This custom score uses the 36-series basket, which includes monthly growth in the published US LEI itself.</p>
+<p><b>Acceleration.</b> Average ΔZ uses the latest signed Z minus the preceding valid signed Z per indicator. LEI-style change uses the same difference in signed transformed inputs with the original inverse SD factors. Only series with two valid scores participate. We normalize their weights to 100%. For joint bulletins we compare the last two valid periods. A move from −0.8 to −0.3 adds +0.5 before weighting. The two acceleration lines never feed the score calculations.</p>
+<p><b>Calibration.</b> @@CALIBRATION@@ These estimates use later information for earlier dates, so this is a retrospective comparison.</p>
+<p><b>Transformations.</b> The comparison follows the earlier project for 10 standardized survey levels, symmetric growth for positive levels and reported monthly growth, changes in percentage points for rates, and two successive four-week averages for claims. We use a midpoint employment base for all three payroll changes. ADP uses a BLS private employment proxy. Consumer credit enters as a reported dollar change.</p>
+<p><b>Timing.</b> The latest valid first print updates both scores on its release day once Average Z has enough history. Prior BLS employment denominators use revised levels. A same-day prior can supply the base for permits. Claims and unemployment have negative signs. Dates without new releases retain the previous daily score.</p>
+<p><a href="@@METHOD@@" target="_blank" rel="noopener">The Conference Board • Composite index methodology, steps 1–3</a></p></details>
+<section><header><div><div class="row"><h2>Daily contributions</h2><button id="levels" class="on">Scores</button><button id="diff">Acceleration</button></div><p id="coverage"></p></div><div class="row"><input id="asof" type="date" aria-label="Contribution date"><button id="reset">Range end</button></div></header>
+<div class="scroll"><table><thead><tr><th>Indicator</th><th>Released</th><th>Reference</th><th id="zHead" class="z">Signed Z</th><th class="z" id="zcHead">Z contribution</th><th id="xHead" class="l">Signed x</th><th class="l">Weight</th><th class="l" id="xcHead">LEI contribution</th><th>LEI-style treatment</th></tr></thead>
+<tbody id="rows"></tbody><tfoot id="total"></tfoot></table></div></section>
+<small>Source • Local Bloomberg release cache &nbsp; / &nbsp; Daily comparison • Research use</small>
+</main>
+<script>
+const D=@@DATA@@;
+const $=id=>document.getElementById(id), dates=D.dates, last=dates.at(-1), fmt=x=>x==null?'—':x.toFixed(4);
+for(let id of ['from','to','asof']){$(id).min=dates[0];$(id).max=last}
+function corr(a,b,id,nid){
+ let n=0,s=0,t=0,p=0,q=0,r=0;
+ a.forEach((x,i)=>{let y=b[i];if(x==null||y==null)return;n++;s+=x;t+=y;p+=x*x;q+=y*y;r+=x*y});
+ let u=n*p-s*s,v=n*q-t*t;
+ $(id).textContent=n>=2&&u>1e-12&&v>1e-12?((n*r-s*t)/Math.sqrt(u*v)).toFixed(3):'—';
+ $(nid).textContent=n.toLocaleString('en-US')+' paired days';
+}
+function draw(id,ts,a,b){
+ const overlay=id==='bbgZ'||id==='bbgChange';
+ const change=id==='change'||id==='change3'||id==='bbgChange', limit=id==='change3'?0.75:1.5;
+ const names=overlay?[change?'3M Average ΔZ':'3M Average Z','ECSURPUS Index']:(change?['Average ΔZ','LEI-style Δ']:['Average Z','LEI-style']);
+ const lines=[a,b].map((s,i)=>({x:ts,y:s,name:names[i],type:'scatter',mode:'lines',connectgaps:overlay&&i===1,
+   line:{color:i?(overlay?'#4852A4':'#BA531B'):'#007875',width:1.8,shape:(id==='chart'||id==='change')?'hv':'linear',simplify:false},
+   hovertemplate:'%{y:.4f}<extra>%{fullData.name}</extra>'}));
+ let box=$(id);
+ const zoom=!$(change?'accScale':'fullScale').checked && [a,b].some(s=>s.some(v=>Math.abs(v)>limit));
+ Plotly.react(box,lines,{showlegend:false,hovermode:'x unified',margin:{l:56,r:17,b:39,t:15},
+    font:{family:'Segoe UI, Arial',color:'#435e70'},xaxis:{type:'date',range:[ts[0],ts.at(-1)],hoverformat:'%d %b %Y',showgrid:false,fixedrange:true,
+      ...(ts.length>5500?{tick0:ts[0],dtick:window.innerWidth<690?'M60':'M24',tickformat:'%Y'}:{})},
+    yaxis:{fixedrange:true,gridcolor:'#eaf0f3',zerolinecolor:'#849ba9',rangemode:'tozero',autorange:!zoom,range:zoom?[-limit,limit]:undefined}},
+    {responsive:true,displayModeBar:false});
+ if(!box.bound){box.on('plotly_click',event=>detail(String(event.points[0].x).slice(0,10),change));box.bound=true}
+}
+let changes=false;
+function detail(dt,delta=changes){
+ changes=delta;
+ $('levels').classList.toggle('on',!changes);$('diff').classList.toggle('on',changes);
+ $('zHead').textContent=changes?'ΔZ':'Signed Z';$('xHead').textContent=changes?'Δx':'Signed x';
+ $('zcHead').textContent=changes?'ΔZ contribution':'Z contribution';
+ $('xcHead').textContent=changes?'LEI Δ contribution':'LEI contribution';
+ if(!dates.includes(dt))return;
+ $('asof').value=dt;
+ let n=0,den=0;
+ const data=D.events.map(([name,ticker,rule,inv,records])=>{
+   let rec=records.findLast(r=>r[0]<=dt);
+   if(changes && rec)rec=rec[4]==null?null:[rec[0],rec[1]+'<small>vs '+rec[6]+'</small>',rec[4],rec[5]];
+   if(rec){n++;den+=inv}
+   return {name,ticker,rule,inv,rec};
+ });
+ $('coverage').textContent=n+(changes?' of 36 paired on ':' of 36 active on ')+dt+'  •  Equal Z weight '+(100/n).toFixed(2)+'% per active indicator';
+ $('rows').innerHTML=data.map(({name,ticker,rule,inv,rec})=>{
+   const [day,ref,z,x]=rec||[], w=inv/den;
+   const vals=rec?[day,ref,fmt(z),fmt(z/n),fmt(x),(100*w).toFixed(2)+'%',fmt(w*x)]:Array(7).fill('—');
+   return '<tr><td>'+name+'<small>'+ticker+'</small></td>'+vals.map((v,i)=>'<td class="'+(i===3?'z':i===6?'l':'')+'">'+v+'</td>').join('')+'<td>'+rule+'</td></tr>';
+ }).join('');
+ const i=dates.indexOf(dt);
+ $('total').innerHTML='<tr><td>Total</td><td colspan="3"></td><td>'+fmt((changes?D.az:D.avg)[i])+'</td><td></td><td>100%</td><td>'+fmt((changes?D.ax:D.lei)[i])+'</td><td></td></tr>';
+}
+function update(preset=''){
+ let a=dates.indexOf($('from').value), end=dates.indexOf($('to').value);
+ if(a<0||end<0||a>=end){$('from').value=dates[0];$('to').value=last;a=0;end=dates.length-1;preset='Full history'}
+ document.querySelectorAll('#ranges button').forEach(b=>b.classList.toggle('on',b.textContent===preset));
+ const slice=arr=>arr.slice(a,end+1);
+ const [ts,z,l,m,r]=[dates,D.avg,D.lei,D.three,D.lei3].map(slice);
+ $('z').textContent=fmt(z.at(-1));$('l').textContent=fmt(l.at(-1));
+ $('z3').textContent='3M average   '+fmt(m.at(-1));$('l3').textContent='3M average   '+fmt(r.at(-1));
+ corr(z,l,'cor','n');corr(m,r,'cor3','n3');
+ const outside=[z,l,m,r].some(s=>s.some(v=>Math.abs(v)>1.5));
+ $('scaleNote').textContent=outside&&!$('fullScale').checked?'Axes with extreme moves are limited to ±1.5. Select Full scale to see every peak and trough.':'Showing the full range of values.';
+ draw('chart',ts,z,l);draw('ma',ts,m,r);
+ const bbg=slice(D.bbg).map((v,i)=>m[i]==null?null:v);
+ corr(m,bbg,'bbgZCorr','bbgZCount');
+ draw('bbgZ',ts,m,bbg);
+ const [az,ax,az3,ax3]=[D.az,D.ax,D.az3,D.ax3].map(slice);
+ $('az').textContent=fmt(az.at(-1));$('ax').textContent=fmt(ax.at(-1));
+ $('az3').textContent='3M average   '+fmt(az3.at(-1));$('ax3').textContent='3M average   '+fmt(ax3.at(-1));
+ corr(az,ax,'acor','an');corr(az3,ax3,'acor3','an3');
+ $('accNote').textContent=$('accScale').checked?'Showing the full range of values.':'Extreme moves beyond ±1.5 on the first and third charts or ±0.75 on the middle chart are outside the view. All values enter the calculations.';
+ draw('change',ts,az,ax);draw('change3',ts,az3,ax3);
+ corr(az3,bbg,'bbgChangeCorr','bbgChangeCount');
+ draw('bbgChange',ts,az3,bbg);detail(ts.at(-1));
+}
+function range(label){
+ let start=new Date(last+'T00:00:00Z');
+ if(label!=='Full history')start.setUTCFullYear(start.getUTCFullYear()-parseInt(label));
+ $('from').value=label==='Full history'?dates[0]:start.toISOString().slice(0,10);
+ $('to').value=last;update(label)
+}
+document.querySelectorAll('#ranges button').forEach(b=>b.onclick=()=>range(b.textContent));
+$('from').onchange=$('to').onchange=()=>update();
+$('asof').onchange=()=>detail($('asof').value);$('reset').onclick=()=>detail($('to').value);
+$('levels').onclick=()=>detail($('asof').value,false);
+$('diff').onclick=()=>detail($('asof').value,true);
+$('accScale').onchange=$('fullScale').onchange=()=>{
+ const day=$('asof').value;
+ update(document.querySelector('#ranges button.on')?.textContent||'');
+ detail(day);
+};
+range('Full history');
+</script></body></html>
