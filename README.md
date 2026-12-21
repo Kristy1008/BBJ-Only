@@ -13,16 +13,18 @@ python -m pip install -r requirements.txt
 python -c "import blpapi; print(blpapi.version())"
 python pull_data.py
 python main.py
+python compare_lei.py
 ```
 
-Use the same Python interpreter for both scripts. Close the workbook before rebuilding it. After setup, you can also run the two files in order from your IDE.
+Use the same Python interpreter for all three scripts. Close the output workbooks before rebuilding them. After setup, you can run the files in order from your IDE.
 
 1. **pull_data.py** requests the first releases and checks their dates against a second Bloomberg query. It also requests three monthly BLS employment levels for payroll scaling and checks same-day prior values for building permits. It saves the releases in `data/releases.parquet` and the Bloomberg ECO US Surprise Index (`ECSURPUS Index`, `PX_LAST`) in `data/ecsurpus.parquet`.
 2. **main.py** uses that cache and writes a single Excel workbook in the project folder. You can rerun this step offline.
+3. **compare_lei.py** reads the same cache offline and writes **US Activity - LEI vs Average Z - Bloomberg.xlsx** and **US Activity - LEI vs Average Z.html**. If you already have both current cache files, you can rerun this script alone.
 
-The cutoff defaults to **2026-12-18**. Both scripts check separate fingerprints for the accepted release history, prior employment levels and same-day permit denominators. A mismatch stops the reference run before it replaces your files. Bloomberg may change historical data or return different coverage under different entitlements. The repository contains no Bloomberg observations or generated workbooks.
+The cutoff defaults to **2026-12-18**. The reference run checks separate fingerprints for the accepted release history, prior employment levels and same-day permit denominators. A mismatch stops the reference run before it replaces your files. Bloomberg may change historical data or return different coverage under different entitlements. The repository contains no Bloomberg observations or generated workbooks.
 
-For a later run, change `END_DATE` in `pull_data.py` to `"auto"` and run both scripts. This selects the previous weekday. Restore `SNAPSHOT_END` and rerun both scripts to return to the reference configuration. Keep the default settings and `series.csv` unchanged for reproduction.
+For a later run, change `END_DATE` in `pull_data.py` to `"auto"` and run the three scripts. This selects the previous weekday. Restore `SNAPSHOT_END` and rerun the scripts to return to the reference configuration. Keep the default settings and `series.csv` unchanged for reproduction.
 
 If the release cache already includes the same-day permit denominators, refresh only the benchmark for that cutoff with `python pull_data.py --benchmark-only`, then run `python main.py`. For a new or older cache, run the full pull.
 

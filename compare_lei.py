@@ -19,6 +19,14 @@ LEI_EXCLUSION = ("2020-03-01", "2021-12-31")
 FIRST = raw.FIRST
 
 
+def checked_zip(*columns):
+    """Check Excel layout sizes before pairing columns, including on Python 3.9."""
+    sizes = [len(column) for column in columns]
+    if len(set(sizes)) != 1:
+        raise ValueError(f"Excel column counts do not match: {sizes}")
+    return zip(*columns)
+
+
 def calibration_note():
     span = " to ".join(pd.Timestamp(day).strftime("%b %Y") for day in LEI_EXCLUSION)
     return (f"LEI-style input SDs and survey means and SDs exclude {span} from the fixed "
@@ -217,7 +225,7 @@ def excel(path, data):
         sh.freeze_panes(FIRST-1, 1)
         sh.repeat_rows(0, FIRST-2)
         sh.set_row(FIRST-2, 50)
-        for j, (name, wid) in enumerate(zip(columns, widths, strict=True)):
+        for j, (name, wid) in enumerate(checked_zip(columns, widths)):
             sh.set_column(j,j,wid)
             sh.write(FIRST-2,j,name,heads[colors.get(j,0)])
 
@@ -426,7 +434,7 @@ def excel(path, data):
             ws.set_row(top-1,28)
             cell(ws,top,0,info.indicator,mask=None)
             cell(ws,top,1,"No",mask=None)
-        for j,(value,expr,mask) in enumerate(zip(values,formulas,masks,strict=True),2):
+        for j,(value,expr,mask) in enumerate(checked_zip(values,formulas,masks),2):
             tint = {2:1,3:2}.get(j,0)
             cell(ws,r,j,value,expr,mask,tint)
             if k in focus:
