@@ -1,0 +1,245 @@
+"""Fetch only the reviewed US ECSU release basket from Bloomberg Desktop."""
+from collections import defaultdict
+from datetime import date, timedelta, datetime
+from pathlib import Path
+import hashlib
+import math
+import time
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parent
+CACHE = ROOT / "data" / "releases.parquet"
+FETCH_START = "1996-01-01"
+SNAPSHOT_END = "2026-12-18"
+END_DATE = SNAPSHOT_END  # Change to "auto" for the previous weekday.
+ACCEPT = ("Matched", "Joint")
+SNAPSHOT_HASH = "5be3a0dfc59dfca71ad1892d5380dd8b8aa3657acd36968c6f5e83a6cf7b3c64"
+
+
+def check_snapshot(frame):
+    """Check every accepted input against the reviewed run, without storing data in Git."""
+    end = frame.attrs["end"]
+    if END_DATE != "auto" and end != END_DATE:
+        raise ValueError("Cache cutoff differs from END_DATE. Run pull_data.py again.")
+    if end != SNAPSHOT_END:
+        print(f"Custom cutoff {end}. Snapshot comparison skipped.")
+        return
+    accepted = frame.loc[frame.status.isin(ACCEPT)].sort_values(["id", "reference"])
+    text = accepted.to_csv(index=False, lineterminator="\n", float_format="%.17g")
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != SNAPSHOT_HASH:
+        raise ValueError(
+            "The Bloomberg records differ from the reviewed snapshot. Check release dates, "
+            "vintages and entitlements. No output was overwritten. To run fresh data, "
+            "set END_DATE to 'auto' and rerun both scripts after the snapshot date."
+        )
+    print(f"PASS {len(accepted):,} accepted Bloomberg records match the {end} snapshot.")
+
+
+def universe():
+    items = pd.read_csv(ROOT / "series.csv", keep_default_na=False).set_index("id")
+    if not items.index.is_unique or len(items) != 36 or not items.ticker.is_unique:
+        raise ValueError("Expected 36 distinct US ECSU inputs.")
+    return items
+
+
+class Desktop:
+    def __enter__(self):
+        import blpapi
+        self.b = blpapi
+        self.session = blpapi.Session()
+        if not self.session.start() or not self.session.openService("//blp/refdata"):
+            self.session.stop()
+            raise ConnectionError("Sign in to Bloomberg Desktop and check API access.")
+        self.service = self.session.getService("//blp/refdata")
+        return self
+
+    def __exit__(self, *args):
+        self.session.stop()
+
+    def responses(self, req):
+        self.session.sendRequest(req)
+        until = time.monotonic() + 120
+        while time.monotonic() < until:
+            event = self.session.nextEvent(1000)
+            if event.eventType() not in (self.b.Event.RESPONSE, self.b.Event.PARTIAL_RESPONSE):
+                continue
+            for msg in event:
+                response = msg.toPy()
+                if response.get("responseError"):
+                    raise RuntimeError("Bloomberg request failed. Check Desktop access and overrides.")
+                yield response
+            if event.eventType() == self.b.Event.RESPONSE:
+                return
+        raise TimeoutError("Bloomberg did not complete the request.")
+
+    @staticmethod
+    def apply_overrides(req, overrides):
+        for k, v in overrides.items():
+            ov = req.getElement("overrides").appendElement()
+            ov.setElement("fieldId", k)
+            ov.setElement("value", str(v))
+
+    def fetch(self, tickers, fields, overrides, start, end):
+        req = self.service.createRequest("HistoricalDataRequest")
+        for t in tickers:
+            req.append("securities", t)
+        for f in fields:
+            req.append("fields", f)
+        req.set("startDate", start.replace("-", ""))
+        req.set("endDate", end.replace("-", ""))
+        req.set("periodicitySelection", "DAILY")
+        req.set("nonTradingDayFillOption", "ACTIVE_DAYS_ONLY")
+        self.apply_overrides(req, overrides)
+        data, errors = defaultdict(list), {}
+        for response in self.responses(req):
+            q = response.get("securityData", {})
+            ticker = q.get("security")
+            if ticker not in tickers:
+                # Bloomberg may normalize multiple spaces in a security name.
+                i = q.get("sequenceNumber", -1)
+                if not 0 <= i < len(tickers):
+                    raise RuntimeError("Unexpected Bloomberg security identifier")
+                ticker = tickers[i]
+            if q.get("securityError"):
+                errors[ticker] = q["securityError"].get("category", "Security error")
+            elif q.get("fieldExceptions"):
+                errors[ticker] = "Unavailable fields " + ", ".join(
+                    z["fieldId"] for z in q["fieldExceptions"])
+            elif "fieldData" in q:
+                data[ticker].extend(q["fieldData"])
+        return data, errors
+
+
+
+# Previously reviewed multi-period bulletins. Dates still have to come from Bloomberg.
+BULLETINS = {
+    '2013-11-26': (('PERMIT',), ('2013-09', '2013-10')),
+    '2013-12-04': (('HSN1F',), ('2013-09', '2013-10')),
+    # Census NRS initial estimates for adjacent months. Both Bloomberg
+    # reference rows must share the date and the later print must match.
+    '2026-01-13': (('HSN1F',), ('2025-09', '2025-10')),
+    '2026-02-20': (('HSN1F',), ('2025-11', '2025-12')),
+    '2026-05-05': (('HSN1F',), ('2026-02', '2026-03')),
+    '2013-11-04': (('orders_mom',), ('2013-08', '2013-09')),
+    '2013-12-02': (('construction_mom',), ('2013-09', '2013-10')),
+    '2025-12-23': (('ip_mom', 'TCU'), ('2025-10', '2025-11')),
+    '2026-01-21': (('construction_mom',), ('2025-09', '2025-10')),
+    '2026-02-27': (('construction_mom',), ('2025-11', '2025-12')),
+    '2026-05-07': (('construction_mom',), ('2026-02', '2026-03')),
+    '2025-12-16': (('payroll_change', 'USMMMNCH'),
+                   ('2025-10', '2025-11')),
+    '2026-01-22': (('PersIncome', 'NominalPCE'), ('2025-10', '2025-11')),
+    '2019-03-01': (('PersIncome',), ('2018-12', '2019-01')),
+    '2019-04-29': (('NominalPCE',), ('2019-02', '2019-03')),
+    '2013-12-18': (('HOUST',), ('2013-09', '2013-10', '2013-11')),
+    '2026-01-09': (('HOUST',), ('2025-09', '2025-10')),
+    '2026-02-18': (('HOUST',), ('2025-11', '2025-12')),
+    '2026-04-29': (('HOUST',), ('2026-02', '2026-03')),
+}
+
+# Both series appeared on the same day, but continuing claims lag by one week.
+CLAIMS_BULLETINS = {
+    ('2025-11-20', key): tuple(str(day.date()) for day in pd.date_range(start, periods=8, freq='7D'))
+    for key, start in [('ICSA', '2025-09-26'), ('CCSA', '2025-09-19')]
+}
+JOINT = {'2026-01-23': {'2025-10', '2025-11'}, '2026-04-30': {'2026-02', '2026-03'}}
+
+
+
+def by_date(rows):
+    out = {}
+    for row in rows:
+        value = row.get("ACTUAL_RELEASE")
+        if value is None or not math.isfinite(value):
+            continue
+        key = row["date"].isoformat()
+        if key in out and out[key] != row:
+            raise ValueError(f"Conflicting records for {key}")
+        out[key] = row
+    return out
+
+
+def reviewed_group(key, day, refs):
+    if (day, key) in CLAIMS_BULLETINS:
+        return sorted(refs) == list(CLAIMS_BULLETINS[day, key])
+    names, expected = BULLETINS.get(day, ((), ()))
+    if key == "LEImom":
+        names, expected = ("LEImom",), JOINT.get(day, ())
+    return key in names and sorted(r[:7] for r in refs) == sorted(expected)
+
+
+def reconcile(key, periods, releases, stage, end):
+    """The event clock must come from the same security and selected stage."""
+    dates = defaultdict(list)
+    for ref, rec in sorted(periods.items()):
+        stamp = rec.get("ECO_RELEASE_DT")
+        if stamp:
+            text = str(int(stamp))
+            day = datetime.strptime(text, "%Y%m%d").date().isoformat()
+            if day <= end:
+                dates[day].append(ref)
+    for day, refs in dates.items():
+        other = releases.get(day, {}).get("ACTUAL_RELEASE")
+        confirmed = other is not None and math.isclose(
+            periods[refs[-1]]["ACTUAL_RELEASE"], other, abs_tol=1e-9)
+        joint = len(refs) > 1 and reviewed_group(key, day, refs)
+        basis = "Unmatched"
+        if confirmed and len(refs) == 1:
+            basis = "Matched"
+        elif joint and confirmed:
+            basis = "Joint"
+        for ref in refs:
+            status = basis
+            if (key == "HSN1F" and ref[:7] == "2013-09") or (
+                key == "PERMIT" and ref[:7] in {"2025-09", "2025-11", "2026-02"}):
+                status = "Revised"
+            yield [key, ref, day, periods[ref]["ACTUAL_RELEASE"], stage or "Default", status]
+
+
+def pull():
+    # Request through month-end for surveys, but use only releases up to the cutoff.
+    cutoff = date.today() - timedelta(days=1)
+    while cutoff.weekday() >= 5:
+        cutoff -= timedelta(days=1)
+    end = cutoff.isoformat() if END_DATE == "auto" else date.fromisoformat(END_DATE).isoformat()
+    upper = str((pd.Timestamp(end) + pd.offsets.MonthEnd(0)).date())
+    items = universe()
+    rows = []
+    with Desktop() as api:
+        for stage in ("", "P"):
+            jobs = items.loc[(items.stage == stage) | ((stage == "") & items.preliminary_from.ne(""))]
+            options = {"RELEASE_STAGE_OVERRIDE": stage} if stage else {}
+            for i in range(0, len(jobs), 8):
+                batch = jobs.iloc[i:i+8]
+                tickers = batch.ticker.tolist()
+                periods, err = api.fetch(tickers, ["ACTUAL_RELEASE", "ECO_RELEASE_DT"],
+                                          options, FETCH_START, upper)
+                by_release, err2 = api.fetch(tickers, ["ACTUAL_RELEASE"],
+                                             dict(options, RELEASE_DATE_OVERRIDE=1), FETCH_START, end)
+                if err or err2:
+                    raise RuntimeError(f"Bloomberg returned errors. Previous cache retained. {err} {err2}")
+                for key, info in batch.iterrows():
+                    for row in reconcile(key, by_date(periods[info.ticker]),
+                                         by_date(by_release[info.ticker]), stage, end):
+                        if info.preliminary_from and (row[2] >= info.preliminary_from) != bool(stage):
+                            continue
+                        rows.append(row)
+                print(f"Received {len(tickers)} series at {stage or 'default'} stage.", flush=True)
+    frame = pd.DataFrame(rows, columns=["id", "reference", "published", "value", "stage", "status"])
+    frame["ticker"] = frame.id.map(items.ticker)
+    frame = frame.sort_values(["id", "reference"]).reset_index(drop=True)
+    live = frame[frame.status.isin(ACCEPT)]
+    if set(live.id) != set(items.index) or live.duplicated(["id","reference"]).any():
+        raise RuntimeError("Missing or duplicate first prints. Previous cache retained.")
+    frame.attrs = {"end": end, "field": "ACTUAL_RELEASE", "start": FETCH_START}
+    check_snapshot(frame)
+    CACHE.parent.mkdir(exist_ok=True)
+    temp = CACHE.with_suffix(".partial")
+    frame.to_parquet(temp, index=False)
+    temp.replace(CACHE)
+    print(f"{CACHE} through {end}\n{frame.status.value_counts().to_string()}")
+
+
+if __name__ == "__main__":
+    pull()
