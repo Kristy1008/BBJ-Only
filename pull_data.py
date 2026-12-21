@@ -1,4 +1,5 @@
-"""Fetch the US ECSU release basket and three prior-month employment levels."""
+"""Fetch the US release basket, employment levels and a separate Bloomberg benchmark."""
+import argparse
 from collections import defaultdict
 from datetime import date, timedelta, datetime
 from pathlib import Path
@@ -10,6 +11,8 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "data" / "releases.parquet"
+BENCHMARK = "ECSURPUS Index"
+BENCHMARK_CACHE = CACHE.with_name("ecsurpus.parquet")
 FETCH_START = "1996-01-01"
 SNAPSHOT_END = "2026-12-18"
 END_DATE = SNAPSHOT_END  # Change to "auto" for the previous weekday.
@@ -296,7 +299,37 @@ def reconcile(key, periods, releases, stage, end):
             yield [key, ref, day, periods[ref]["ACTUAL_RELEASE"], stage or "Default", status]
 
 
-def pull():
+def fetch_benchmark(api, end):
+    """Keep Bloomberg's dated index observations separate from economic releases."""
+    data, errors = api.fetch([BENCHMARK], ["PX_LAST"], {}, FETCH_START, end)
+    if errors or not data.get(BENCHMARK):
+        raise RuntimeError(f"No {BENCHMARK} history. Check Bloomberg access. {errors}")
+    quotes = pd.DataFrame(data[BENCHMARK], columns=["date", "PX_LAST"]).dropna(subset=["PX_LAST"])
+    quotes["date"] = pd.to_datetime(quotes.date)
+    quotes = quotes.sort_values("date").reset_index(drop=True)
+    if (quotes.empty or not quotes.date.is_unique or not quotes.date.between(FETCH_START, end).all()
+            or not quotes.PX_LAST.map(math.isfinite).all()):
+        raise ValueError(f"Invalid {BENCHMARK} observations. Previous cache retained.")
+    quotes.attrs = {"ticker": BENCHMARK, "field": "PX_LAST", "end": end}
+    return quotes
+
+
+def save_benchmark(quotes):
+    temp = BENCHMARK_CACHE.with_suffix(".partial")
+    quotes.to_parquet(temp, index=False)
+    temp.replace(BENCHMARK_CACHE)
+    print(f"{BENCHMARK}: {len(quotes):,} observations through {quotes.date.max():%Y-%m-%d}")
+
+
+def pull(*, benchmark_only=False):
+    if benchmark_only:
+        if not CACHE.exists():
+            raise FileNotFoundError("Run pull_data.py without options to create the release cache first.")
+        releases = pd.read_parquet(CACHE)
+        check_snapshot(releases)
+        with Desktop() as api:
+            save_benchmark(fetch_benchmark(api, releases.attrs["end"]))
+        return
     # Request through month-end for surveys, but use only releases up to the cutoff.
     cutoff = date.today() - timedelta(days=1)
     while cutoff.weekday() >= 5:
@@ -334,6 +367,7 @@ def pull():
         levels, errors = api.fetch(list(EMPLOYMENT.values()), ["PX_LAST"], {}, prior_start, end)
         if errors:
             raise RuntimeError(f"Employment levels unavailable. Previous cache retained. {errors}")
+        quotes = fetch_benchmark(api, end)
     frame = pd.DataFrame(rows, columns=PRINT_COLUMNS[:-1])
     frame["ticker"] = frame.id.map(items.ticker)
     frame = frame.sort_values(["id", "reference"]).reset_index(drop=True)
@@ -347,9 +381,13 @@ def pull():
     CACHE.parent.mkdir(exist_ok=True)
     temp = CACHE.with_suffix(".partial")
     frame.to_parquet(temp, index=False)
+    save_benchmark(quotes)
     temp.replace(CACHE)
     print(f"{CACHE} through {end}\n{frame.status.value_counts().to_string()}")
 
 
 if __name__ == "__main__":
-    pull()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--benchmark-only", action="store_true",
+                        help="Fetch just the surprise index through the existing release cutoff.")
+    pull(benchmark_only=parser.parse_args().benchmark_only)
