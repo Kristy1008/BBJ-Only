@@ -11,40 +11,29 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
 from openpyxl.styles import Font, PatternFill
 
-INPUT_FILE = r""  # Example: r"C:\Research\Stocks.xlsx". Leave blank to try three US stocks.
+INPUT_FILE = r""  # Paste the full workbook path here, e.g. r"C:\Research\Stocks.xlsx"
 
 
-def example_file():
-    path = Path(__file__).with_name("Example Tickers.xlsx")
-    if not path.exists():
-        book = Workbook()
-        for ticker in ("Ticker", "AAPL US Equity", "MSFT US Equity", "NVDA US Equity"):
-            book.active.append([ticker])
-        book.active.column_dimensions["A"].width = 24
-        book.save(path)
-    print(f"Using example input: {path}")
-    return path
-
-
-def read_tickers(path):
+def read_sedols(path):
     book = load_workbook(path, read_only=True, data_only=True)
+    codes = []
     try:
-        values = book.worksheets[0].iter_rows(max_col=1, values_only=True)
-        names = [str(v).strip() for (v,) in values if v is not None and str(v).strip()]
+        for (value,) in book.worksheets[0].iter_rows(max_col=1, values_only=True):
+            if value is None:
+                continue
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            code = str(value).strip().upper()
+            if not code or (not codes and code.replace("_", " ") in
+                            {"SEDOL", "SEDOLS", "SEDOL CODE", "SEDOL ID", "ID SEDOL1", "SEDOL1"}):
+                continue
+            # Excel drops leading zeros when SEDOLs are stored as numbers.
+            codes.append(code.zfill(7) if code.isdigit() else code)
     finally:
         book.close()
-    if names and names[0].lower() in {"ticker", "tickers", "symbol", "bloomberg ticker", "bbg ticker"}:
-        names.pop(0)
-    if not names:
-        raise ValueError("No tickers in column A of the first worksheet.")
-    return names
-
-
-def security(name):
-    code = " ".join(name.upper().split())
-    if code.endswith(" EQUITY"):
-        return code[:-7] + " Equity"
-    return code + (" Equity" if " " in code else " US Equity")
+    if not codes:
+        raise ValueError("No SEDOLs in column A of the first worksheet.")
+    return codes
 
 
 def dollar_adv(rows):
@@ -67,7 +56,7 @@ def dollar_adv(rows):
     return mean(amounts)
 
 
-def fetch(tickers):
+def fetch(securities):
     end = date.today() - timedelta(days=1)
     session = blpapi.Session()
     result = {}
@@ -75,11 +64,11 @@ def fetch(tickers):
         if not session.start() or not session.openService("//blp/refdata"):
             raise ConnectionError("Sign in to Bloomberg Desktop and check Desktop API access.")
         service = session.getService("//blp/refdata")
-        for start in range(0, len(tickers), 50):
-            batch = tickers[start:start + 50]
+        for start in range(0, len(securities), 50):
+            batch = securities[start:start + 50]
             req = service.createRequest("HistoricalDataRequest")
-            for ticker in batch:
-                req.append("securities", ticker)
+            for security in batch:
+                req.append("securities", security)
             for field in ("TURNOVER", "EQY_WEIGHTED_AVG_PX", "VOLUME"):
                 req.append("fields", field)
             req.set("currency", "USD")
@@ -88,7 +77,7 @@ def fetch(tickers):
             req.set("periodicitySelection", "DAILY")
             req.set("nonTradingDayFillOption", "ACTIVE_DAYS_ONLY")
             session.sendRequest(req)
-            history = {ticker: [] for ticker in batch}
+            history = {security: [] for security in batch}
             deadline = monotonic() + 120
             while True:
                 if monotonic() > deadline:
@@ -101,44 +90,52 @@ def fetch(tickers):
                     if reply.get("responseError"):
                         raise RuntimeError(reply["responseError"])
                     data = reply["securityData"]
-                    ticker = data.get("security")
-                    if ticker not in history:
+                    security = data.get("security")
+                    if security not in history:
                         index = data.get("sequenceNumber", -1)
                         if not 0 <= index < len(batch):
-                            raise ValueError("Cannot match Bloomberg response to an input ticker.")
-                        ticker = batch[index]
+                            raise ValueError("Cannot match Bloomberg response to an input security.")
+                        security = batch[index]
                     if data.get("securityError"):
-                        print(ticker, data["securityError"].get("message", "Security error"))
-                    history[ticker].extend(data.get("fieldData", []))
+                        print(security, data["securityError"].get("message", "Security error"))
+                    history[security].extend(data.get("fieldData", []))
                 if event.eventType() == blpapi.Event.RESPONSE:
                     break
-            for ticker, rows in history.items():
-                result[ticker] = dollar_adv(rows)
-                if result[ticker] is None:
-                    print(f"{ticker}: check ticker, permissions or missing trading history.")
+            for security, rows in history.items():
+                result[security] = dollar_adv(rows)
+                if result[security] is None:
+                    print(f"{security}: check security, permissions or missing trading history.")
     finally:
         session.stop()
     return result
 
 
 def main(path):
-    path = Path(path).expanduser().resolve()
+    if not str(path).strip():
+        raise SystemExit("Set INPUT_FILE to the full Excel path or pass it on the command line.")
+    path = Path(str(path).strip().strip('"')).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Input workbook not found: {path}")
     output = path.with_name("V4 ADV.xlsx")
     if output == path:
         raise ValueError("Rename the input workbook to avoid overwriting it.")
-    names = read_tickers(path)
-    values = fetch(list(dict.fromkeys(map(security, names))))
+    codes = read_sedols(path)
+    identifiers = {code: "/sedol1/" + code for code in codes
+                   if len(code) == 7 and code.isascii() and code.isalnum()}
+    if not identifiers:
+        raise ValueError("Expected seven-character SEDOLs in column A.")
+    values = fetch(list(identifiers.values()))
     book = Workbook()
     sheet = book.active
     sheet.title = "ADV"
-    sheet.append(["Ticker", "30-Day ADV (USD)"])
+    sheet.append(["SEDOL", "30-Day ADV (USD)"])
     for cell in sheet[1]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="15354B")
     sheet["B1"].comment = Comment("Mean daily USD turnover over the last 30 trading dates through yesterday. Missing turnover uses daily VWAP × shares traded.", "Research")
-    for name in names:
-        value = values[security(name)]
-        sheet.append([name, value if value is not None else "N/A"])
+    for code in codes:
+        value = values.get(identifiers.get(code))
+        sheet.append([code, value if value is not None else "N/A"])
         sheet.cell(sheet.max_row, 1).data_type = "s"
         sheet.cell(sheet.max_row, 2).number_format = '"$"#,##0.00'
     sheet.column_dimensions["A"].width = 26
@@ -150,4 +147,4 @@ def main(path):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else INPUT_FILE or example_file())
+    main(sys.argv[1] if len(sys.argv) > 1 else INPUT_FILE)
