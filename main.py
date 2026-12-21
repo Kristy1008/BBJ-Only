@@ -13,8 +13,7 @@ from pull_data import ACCEPT, CACHE, ROOT, check_snapshot, universe
 START = "2006-01-01"
 HISTORY_YEARS = 5
 CHART_START = "2006-01-01"
-OUTPUT = ROOT / "US Activity.xlsx"  # Direct keeps its original filename.
-ADJUSTED_OUTPUT = ROOT / "US Activity - COVID Adjusted.xlsx"
+OUTPUT = ROOT / "Pair to Pair Comparison.xlsx"
 COVID = ("2020-03-01", "2021-12-31")  # Inclusive reference dates, not release dates.
 CHART_LIMIT = 3
 MAX_AGE = {"Monthly": 92, "Weekly": 28}
@@ -143,16 +142,24 @@ NUM = '0.0000;[Red](0.0000);0.0000'
 DATE = 'yyyy-mm-dd'
 
 
-def write_excel(path, items, frames, daily, held, links, *, adjusted=False):
-    version = "COVID-adjusted" if adjusted else "Direct"
-    fit_column = "Q" if adjusted else "G"
-    policy = ("Skip Mar 2020 through Dec 2021 reference periods in prior windows only. Reach further back to fill each window."
-              if adjusted else "Include all valid reference periods in prior windows, including March 2020 through December 2021.")
-    chart_data = daily[["avg", "three"]].clip(-CHART_LIMIT, CHART_LIMIT)
-    chart_col = 5 + len(items)
+def write_excel(path, raw, covid):
+    items, frames, daily, held, links = raw
+    other_items, adjusted_frames, other, adjusted_held, adjusted_links = covid
+    pd.testing.assert_frame_equal(items, other_items)
+    pd.testing.assert_index_equal(daily.index, other.index)
+    for key in items.index:
+        fields = ["row", "reference", "published", "value", "x"]
+        pd.testing.assert_frame_equal(frames[key][fields], adjusted_frames[key][fields], check_exact=True)
+    # Daily sheet columns L onward hold the two blocks of component scores.
+    component_start = 11
+    adjusted_start = component_start + len(items)
+    chart_col = adjusted_start + len(items)
+    chart_data = pd.concat([daily.avg, other.avg, daily.three, other.three], axis=1).clip(
+        -CHART_LIMIT, CHART_LIMIT)
     book = xlsxwriter.Workbook(str(path), {"tmpdir": str(path.parent), "strings_to_urls": False})
-    summary, days, inputs, prints = [book.add_worksheet(n) for n in ("Summary", "Daily", "Inputs", "Prints")]
-    book.set_properties({"title": "US activity | Rolling Z-scores", "author": "Economic Research"})
+    summary, days, inputs, raw_sheet, covid_sheet = [
+        book.add_worksheet(n) for n in ("Summary", "Daily", "Inputs", "Raw", "COVID Adjust")]
+    book.set_properties({"title": "Pair to Pair Comparison | US activity", "author": "Economic Research"})
     def fmt(**kw):
         return book.add_format(dict({"font_name":"Calibri", "font_size":10, "valign":"vcenter",
                                      "font_color":NAVY}, **kw))
@@ -201,7 +208,9 @@ def write_excel(path, items, frames, daily, held, links, *, adjusted=False):
         sheet.merge_range(1, 0, 1, limit-1, caption, note)
         sheet.set_row(1, 30)
         for j, tab in destinations:
-            sheet.write_url(2, j, f"internal:{tab}!A1", link, tab + " →")
+            if sheet == summary or tab == "COVID Adjust":
+                sheet.merge_range(2,j,2,j+1,"",link)
+            sheet.write_url(2, j, f"internal:'{tab}'!A1", link, tab + " →")
         sheet.set_row(2, 23)
         for j, w in enumerate(widths):
             sheet.set_column(j, j, w)
@@ -215,30 +224,28 @@ def write_excel(path, items, frames, daily, held, links, *, adjusted=False):
     end = FIRST + len(daily) - 1
     last = daily.index[-1]
     window = f"{HISTORY_YEARS*12} monthly or {HISTORY_YEARS*52} weekly"
-    setup(prints, "04    /    First releases and rolling Z-scores",
-          f"{version}   /   Each score uses {window} earlier valid inputs from column {fit_column}. {policy}",
-          ["Indicator", "Reference period", "Actual release date", "First value", "Prior value¹",
-           "Rule", "Input x", "Prior count", "Prior mean", "Sample SD", "Raw Z", "Sign", "Signed Z",
-           "Stage", "Date check", "Use in daily series"] + (["Fit input for later releases"] if adjusted else []),
-          [37, 16, 16, 15, 14, 15, 14, 11, 13, 13, 13, 9, 14, 13, 14, 23] + ([18] if adjusted else []),
-          3, {6:1, 10:1, 12:1, 16:2}, 13, [(0,"Summary"),(1,"Daily"),(2,"Inputs")])
-    prints.merge_range("D3:M3", "¹ Prior first print only for growth or difference. A missing adjacent period leaves the change blank.", body)
+    setup(days, "02    /    Daily scores     •     Raw and COVID Adjust",
+          "Each gap equals COVID Adjust minus Raw. B and C use one vote per active series. E and F average the corresponding daily scores over three calendar months.",
+          ["Date", "Raw\nDaily Z", "COVID Adjust\nDaily Z", "Daily gap", "Raw\n3M Z", "COVID Adjust\n3M Z", "3M gap",
+           "Raw\nLive", "Adjust\nLive", "Raw\nUpdates", "Adjust\nUpdates",
+           *["Raw   /   " + name for name in items.indicator],
+           *["Adjust   /   " + name for name in items.indicator],
+           "Plot | Raw daily", "Plot | Adjust daily", "Plot | Raw 3M", "Plot | Adjust 3M"],
+          [16, 14, 17, 13, 14, 17, 13, 11, 11, 11, 11] + [22]*(2*len(items)) + [17]*4, 4,
+          {1:1, 2:2, 4:1, 5:2, **{j:1 for j in range(component_start, adjusted_start)},
+           **{j:2 for j in range(adjusted_start, chart_col)}}, 11,
+          [(0,"Summary"), (1,"Inputs"), (2,"Raw"), (4,"COVID Adjust")])
+    days.set_row(4, 60)
+    days.autofilter(4, 0, end-1, chart_col+3)
+    days.print_area(f"A1:K{end}")
+    days.merge_range("G3:K3", "Scroll right for all 36 scores in each method.", body)
     setup(inputs, "03    /    Inputs and data quality",
-          "US ECSU review basket. Each name links to its latest print. Counts and gaps cover the daily sample. The first print and first score dates include earlier history.",
-          ["Indicator → Prints","Bloomberg ticker","Frequency","Print unit","Rule","Sign","Earliest first print",
-           "First score","Latest release","Prints","Latest Z","Missing reference periods"],
-          [39, 21, 12, 17, 15, 10, 16, 16, 16, 10, 13, 31], 2, {4:1,10:1,11:2}, 12,
-          [(0,"Summary"), (1,"Daily"),(2,"Prints")])
-    setup(days, f"02    /    Daily US activity     •     {version}",
-          "One vote per live series. A new score replaces the previous reading. The orange column averages daily scores over three calendar months, including quiet days.",
-          ["Date","Average Z","3M average Z","Live series","Series updated", *items.indicator, "Chart only | Daily Z", "Chart only | 3M Z"],
-          [16, 15, 16, 12, 12] + [21]*len(items) + [16,16], 5, {1:1, 2:2, chart_col:1, chart_col+1:2}, 10,
-          [(0,"Summary"), (1,"Inputs"),(2,"Prints")])
-    days.set_row(4, 58)
-    days.autofilter(4, 0, end-1, chart_col + 1)
-    days.print_area(f"A1:E{end}")
-    prints.autofilter(4, 0, sum(map(len,frames.values()))+FIRST-2, 16 if adjusted else 15)
-    inputs.autofilter(4, 0, FIRST+len(items)-2, 11)
+          "Click a name for Raw or a ticker for COVID Adjust. Both tabs use the same first prints. Counts and gaps cover the daily sample. Dates include earlier history.",
+          ["Indicator → Raw","Ticker → COVID Adjust","Frequency","Print unit","Rule","Sign","Earliest first print",
+           "First raw score","Latest release","Prints","Raw Z","Adjusted Z","Z gap","Missing reference periods"],
+          [37, 21, 12, 16, 15, 9, 16, 16, 16, 10, 13, 13, 13, 30], 2, {4:1,10:1,11:2}, 14,
+          [(0,"Summary"), (1,"Daily"),(2,"Raw"),(3,"COVID Adjust")])
+    inputs.autofilter(4, 0, FIRST+len(items)-2, 13)
     inputs.set_portrait()
     inputs.set_paper(8)
     inputs.fit_to_pages(1, 1)
@@ -246,64 +253,88 @@ def write_excel(path, items, frames, daily, held, links, *, adjusted=False):
         i = FIRST + pos
         f = frames[key]
         base = int(f.row.iat[0])
-        rule = info["transform"]
         latest = int(f.row.iat[-1])
-        score_row = int(f.loc[f.signed.notna(),"row"].iloc[0])
+        scored = f.loc[f.signed.notna()].iloc[0]
         inputs.set_row(i-1, 32)
-        inputs.write_url(i-1, 0, f"internal:Prints!A{latest}", link, info.indicator)
-        for j, value in enumerate([info.ticker,info.frequency,info.unit,rule,info.sign], 1):
+        inputs.write_url(i-1, 0, f"internal:Raw!A{latest}", link, info.indicator)
+        inputs.write_url(i-1, 1, f"internal:'COVID Adjust'!A{latest}", link, info.ticker)
+        for j, value in enumerate([info.frequency,info.unit,info["transform"],info.sign], 2):
             put(inputs,i,j,value,kind="wrap")
-        put(inputs,i,6,f.published.iloc[0],DATE,f"Prints!C{base}")
-        put(inputs,i,7,f.loc[f.signed.notna(),"published"].iloc[0],DATE,f"Prints!C{score_row}")
-        put(inputs,i,8,f.published.iloc[-1],DATE,f"Prints!C{latest}")
+        put(inputs,i,6,f.published.iloc[0],DATE,f"Raw!C{base}")
+        put(inputs,i,7,scored.published,DATE,f"Raw!C{int(scored.row)}")
+        put(inputs,i,8,f.published.iloc[-1],DATE,f"Raw!C{latest}")
         sample = f.loc[f.published.ge(daily.index[0])]
-        put(inputs,i,9,len(sample),"#,##0",f'COUNTIF(Prints!C{base}:C{latest},">="&Daily!$A$6)')
-        put(inputs,i,10,held[key].iloc[-1],NUM,f"Daily!{xl_col_to_name(5+pos)}{end}","score")
+        put(inputs,i,9,len(sample),"#,##0",f'COUNTIF(Raw!C{base}:C{latest},">="&Daily!$A$6)')
+        a, b = held[key].iat[-1], adjusted_held[key].iat[-1]
+        put(inputs,i,10,a,NUM,f"Daily!{xl_col_to_name(component_start+pos)}{end}","score")
+        put(inputs,i,11,b,NUM,f"Daily!{xl_col_to_name(adjusted_start+pos)}{end}","ma")
+        put(inputs,i,12,b-a,NUM,f"L{i}-K{i}")
         seq = pd.PeriodIndex(sample.reference, freq="W-FRI" if info.frequency=="Weekly" else "M")
         if len(seq):
             missing = pd.period_range(seq[0],seq[-1],freq=seq.freq).difference(seq)
-            text = ", ".join(str(p) for p in missing)
-            put(inputs,i,11,text or "—",kind="wrap")
+            put(inputs,i,13,", ".join(str(p) for p in missing) or "—",kind="wrap")
         else:
-            put(inputs,i,11,"No releases",kind="warn")
-        for r in f.itertuples():
-            n = int(r.row)
-            prints.set_row(n-1, 28 if len(info.indicator)>33 else 19)
-            put(prints,n,0,info.indicator,kind="wrap")
-            put(prints,n,1,r.reference,DATE,kind="source")
-            put(prints,n,2,r.published,DATE,kind="source")
-            put(prints,n,3,r.value,"#,##0.000",kind="source")
-            put(prints,n,4,r.prior,"#,##0.000",f"D{n-1}")
-            put(prints,n,5,rule)
-            expression = {"Growth":f"100*(D{n}/E{n}-1)", "Difference":f"D{n}-E{n}"}.get(rule, f"D{n}")
-            put(prints,n,6,r.x,NUM,expression)
-            if r.n:
-                rg = f"{fit_column}{base+int(r.lo)}:{fit_column}{base+int(r.hi)}"
-                put(prints,n,7,r.n,"0",f"COUNT({rg})")
-                put(prints,n,8,r.mean,NUM,f"AVERAGE({rg})")
-                put(prints,n,9,r.sd,NUM,f"STDEV({rg})")
-            else:
-                put(prints,n,7,0,"0")
-            put(prints,n,10,r.z,NUM,f"(G{n}-I{n})/J{n}")
-            put(prints,n,11,info.sign,"0",f"Inputs!F{i}")
-            put(prints,n,12,r.signed,NUM,f"K{n}*L{n}","score")
-            put(prints,n,13,r.stage)
-            put(prints,n,14,r.status)
-            state = "Update"
-            if pd.isna(r.x):
-                state = "No adjacent prior"
-            elif pd.isna(r.signed):
-                state = "Warm-up" if r.n < HISTORY_YEARS*(52 if info.frequency=="Weekly" else 12) else "Zero SD"
-            elif n < latest and f.published.iat[r.Index+1] == r.published:
-                state = "Earlier in bulletin"
-            put(prints,n,15,state)
-            if adjusted and pd.notna(r.x):
-                # AVERAGE, STDEV and COUNT ignore the exclusion label in a range.
-                if r.fit:
-                    put(prints,n,16,r.x,NUM,f"G{n}")
-                else:
-                    put(prints,n,16,"Excluded",kind="warn")
+            put(inputs,i,13,"No releases",kind="warn")
 
+    def write_prints(prints, history, adjusted):
+        fit_column = "Q" if adjusted else "G"
+        policy = ("Column Q excludes March 2020 through December 2021 by reference date. Every valid release is still scored."
+                  if adjusted else "Column G includes all valid reference periods, including the pandemic.")
+        setup(prints, ("05    /    COVID Adjust" if adjusted else "04    /    Raw") + "     •     Release calculations",
+              f"Each score uses {window} earlier inputs. {policy}",
+              ["Indicator", "Reference period", "Actual release date", "First value", "Prior value¹",
+               "Rule", "Input x", "Prior count", "Prior mean", "Sample SD", "Z before sign", "Sign", "Signed Z",
+               "Stage", "Date check", "Use in daily series"] + (["Fit input for later releases"] if adjusted else []),
+              [37,16,16,15,14,15,14,11,13,13,13,9,14,13,14,23] + ([18] if adjusted else []),
+              3, {6:1,10:1,12:2 if adjusted else 1,16:2}, 13, [(0,"Summary"),(1,"Daily"),(2,"Inputs")])
+        prints.set_tab_color(GOLD if adjusted else TEAL)
+        prints.merge_range("D3:M3", "¹ Only adjacent periods form a change. Each row corresponds to the same release on the other calculation tab.", body)
+        prints.autofilter(4, 0, sum(map(len,history.values()))+FIRST-2, 16 if adjusted else 15)
+        for pos, (key, info) in enumerate(items.iterrows()):
+            i = FIRST + pos
+            f = history[key]
+            base, latest = int(f.row.iat[0]), int(f.row.iat[-1])
+            rule = info["transform"]
+            for r in f.itertuples():
+                n = int(r.row)
+                prints.set_row(n-1, 28 if len(info.indicator)>33 else 19)
+                put(prints,n,0,info.indicator,kind="wrap")
+                put(prints,n,1,r.reference,DATE,kind="source")
+                put(prints,n,2,r.published,DATE,kind="source")
+                put(prints,n,3,r.value,"#,##0.000",f"Raw!D{n}" if adjusted else None, "source")
+                put(prints,n,4,r.prior,"#,##0.000",f"D{n-1}")
+                put(prints,n,5,rule)
+                expression = {"Growth":f"100*(D{n}/E{n}-1)", "Difference":f"D{n}-E{n}"}.get(rule, f"D{n}")
+                put(prints,n,6,r.x,NUM,expression)
+                if r.n:
+                    rg = f"{fit_column}{base+int(r.lo)}:{fit_column}{base+int(r.hi)}"
+                    put(prints,n,7,r.n,"0",f"COUNT({rg})")
+                    put(prints,n,8,r.mean,NUM,f"AVERAGE({rg})")
+                    put(prints,n,9,r.sd,NUM,f"STDEV({rg})")
+                else:
+                    put(prints,n,7,0,"0")
+                put(prints,n,10,r.z,NUM,f"(G{n}-I{n})/J{n}")
+                put(prints,n,11,info.sign,"0",f"Inputs!F{i}")
+                put(prints,n,12,r.signed,NUM,f"K{n}*L{n}","ma" if adjusted else "score")
+                put(prints,n,13,r.stage)
+                put(prints,n,14,r.status)
+                state = "Update"
+                if pd.isna(r.x):
+                    state = "No adjacent prior"
+                elif pd.isna(r.signed):
+                    state = "Warm-up" if r.n < HISTORY_YEARS*(52 if info.frequency=="Weekly" else 12) else "Zero SD"
+                elif n < latest and f.published.iat[r.Index+1] == r.published:
+                    state = "Earlier in bulletin"
+                put(prints,n,15,state)
+                if adjusted and pd.notna(r.x):
+                    # AVERAGE, STDEV and COUNT ignore the exclusion label in a range.
+                    if r.fit:
+                        put(prints,n,16,r.x,NUM,f"G{n}")
+                    else:
+                        put(prints,n,16,"Excluded",kind="warn")
+
+    write_prints(raw_sheet,frames,False)
+    write_prints(covid_sheet,adjusted_frames,True)
     notes = [
         "Reported     /     Use the first published growth rate or net change directly. Payrolls, ADP and manufacturing jobs are changes in thousands. No second difference or revised employment denominator enters the calculation.",
         "Diffusion     /     These surveys already describe changes in business activity. Standardize the published balance or PMI level. Other confidence and sentiment levels use point changes.",
@@ -313,73 +344,82 @@ def write_excel(path, items, frames, daily, held, links, *, adjusted=False):
         "Daily rule     /     Keep one latest valid score per series. Remove readings older than 92 days (monthly) or 28 days (weekly) at the next score update. The active series share equal weight. The basket is fixed to the current review.",
     ]
     for j, line in enumerate(notes, 43):
-        inputs.merge_range(j-1,0,j-1,11,line, note if j%2 else body)
+        inputs.merge_range(j-1,0,j-1,13,line, note if j%2 else body)
         inputs.set_row(j-1, 33)
-    inputs.print_area("A1:L48")
-    values = held.to_numpy()
-    targets = links.to_numpy()
-    last_col = xl_col_to_name(4+len(items))
-    for h, d in enumerate(daily.itertuples()):
+    inputs.print_area("A1:N48")
+    variants = [(held.to_numpy(), links.to_numpy(), "Raw", component_start, "score"),
+                (adjusted_held.to_numpy(), adjusted_links.to_numpy(), "COVID Adjust", adjusted_start, "ma")]
+    # Both calculations share one date axis. Keep exact scores separate from plotted values.
+    for h, (a, b) in enumerate(zip(daily.itertuples(), other.itertuples())):
         n = FIRST + h
-        put(days,n,0,d.Index,DATE)
-        span = f"F{n}:{last_col}{n}"
-        put(days,n,1,d.avg,NUM,f"AVERAGE({span})","score")
-        put(days,n,2,d.three,NUM,f"AVERAGE(B{FIRST+d.first}:B{n})","ma")
-        put(days,n,3,d.live,"0",f"COUNT({span})")
-        put(days,n,4,d.updates,"0")
-        # Clip the two finished lines independently. The rolling average always uses raw B.
-        for offset, col in enumerate(("B", "C")):
+        put(days,n,0,a.Index,DATE)
+        for offset, (matrix, refs, tab, start, tint) in enumerate(variants):
+            point = a if offset == 0 else b
+            span = f"{xl_col_to_name(start)}{n}:{xl_col_to_name(start+len(items)-1)}{n}"
+            put(days,n,1+offset,point.avg,NUM,f"AVERAGE({span})",tint)
+            letter = "BC"[offset]
+            put(days,n,4+offset,point.three,NUM,f"AVERAGE({letter}{FIRST+point.first}:{letter}{n})",tint)
+            put(days,n,7+offset,point.live,"0",f"COUNT({span})")
+            put(days,n,9+offset,point.updates,"0")
+            for j, target in enumerate(refs[h]):
+                if np.isfinite(target):
+                    put(days,n,start+j,matrix[h,j],NUM,f"'{tab}'!M{int(target)}")
+        put(days,n,3,b.avg-a.avg,NUM,f"C{n}-B{n}")
+        put(days,n,6,b.three-a.three,NUM,f"F{n}-E{n}")
+        for offset, col in enumerate("BCEF"):
             put(days,n,chart_col+offset,chart_data.iat[h,offset],NUM,
                 f"MAX(-{CHART_LIMIT},MIN({CHART_LIMIT},{col}{n}))")
-        for j, target in enumerate(targets[h]):
-            if np.isfinite(target):
-                put(days,n,5+j,values[h,j],NUM,f"Prints!M{int(target)}")
 
-    setup(summary, f"01    /    US activity     •     {version}     /     Three-month average Z-score",
-          f"{last:%d %B %Y}     /     36 US indicators in the Bloomberg ECSU review basket. Each reading measures activity relative to its own history. No consensus forecasts enter the score.",
-          [], [14]*12, 0, {}, 12, [(0,"Daily"), (2,"Inputs"),(4,"Prints")])
-    summary.merge_range("F3:L3", f"Charts limit each line to ±{CHART_LIMIT}. Daily columns B and C retain the full scores.", note)
+    setup(summary, "01    /    Pair to Pair Comparison     •     US activity",
+          f"{last:%d %B %Y}     /     Same 36 US indicators and actual release dates. Only the historical samples used for the rolling mean and standard deviation differ.",
+          [], [14]*12, 0, {}, 12, [(0,"Daily"),(2,"Inputs"),(4,"Raw"),(6,"COVID Adjust")])
+    summary.merge_range("I3:L3", "Gap = COVID Adjust minus Raw", note)
     summary.set_zoom(80)
     summary.set_portrait()
     summary.set_paper(9)
     summary.fit_to_pages(1,1)
     summary.center_horizontally()
-    summary.set_row(3, 20)
-    summary.set_row(4, 32)
-    for j, heading, column, value, mask, color in [
-        (0,"Three-month average Z","C",daily.three.iat[-1],NUM,GOLD),
-        (3,"Daily average Z","B",daily.avg.iat[-1],NUM,TEAL),
-        (6,"Live series","D",daily.live.iat[-1],'0" / 36"',NAVY),
-        (9,"As of","A",(last-pd.Timestamp("1899-12-30")).days,DATE,NAVY)
-    ]:
-        summary.merge_range(3,j,3,j+2,heading,fmt(bg_color="#E8F1F3",bold=True,align="center",font_color=color))
-        box = fmt(font_size=17,bold=True,bg_color="#F4F8FA",font_color=color,align="center",num_format=mask)
-        summary.merge_range(4,j,4,j+2,"",box)
-        summary.write_formula(4,j,f"=Daily!{column}{end}",box,float(value))
+
+    def tile(row, left, width, value, st, expr=None):
+        summary.merge_range(row-1,left,row-1,left+width-1,"",st)
+        if expr is None:
+            summary.write(row-1,left,value,st)
+        else:
+            summary.write_formula(row-1,left,"="+expr,st,float(value))
+
+    for j, name in enumerate(["Measure", "Raw", "COVID Adjust", "Gap"]):
+        tile(4,3*j,3,name,colheads[j if j<3 else 0])
+    for n, name, cols, a, b in [(5,"3M average Z","EFG",daily.three.iat[-1],other.three.iat[-1]),
+                                (6,"Daily average Z","BCD",daily.avg.iat[-1],other.avg.iat[-1])]:
+        tile(n,0,3,name,note)
+        summary.set_row(n-1, 26)
+        for j, (v, c, color) in enumerate(zip([a,b,b-a], cols, [TEAL,GOLD,NAVY]),1):
+            box = fmt(font_size=15, bold=True, align="center", bg_color="#F1F6F7",
+                      font_color=color, num_format='0.0000;-0.0000;0.0000')
+            tile(n,j*3,3,v,box,f"Daily!{c}{end}")
+    summary.merge_range("A7:L7", f"Charts limit each line to ±{CHART_LIMIT}. Daily retains the uncapped scores and averages. A release replaces the earlier reading and each active indicator has one vote.",note)
+    summary.set_row(6,24)
 
     def plot(start, anchor, title_text, recent):
         chart = book.add_chart({"type":"line"})
-        for colno, field, title_name, color, width in [
-            (chart_col, "avg", "Daily average Z", TEAL, 1.2),
-            (chart_col+1, "three", "Three-month average Z", GOLD, 2.2)
-        ]:
-            if not recent and field=="avg":
-                continue
-            dates = daily.index[start:]
-            chart.add_series({"name":title_name, "categories":["Daily", FIRST+start-1, 0, end-1, 0],
+        dates = daily.index[start:]
+        for j, name, color in [(0,"Raw",TEAL),(1,"COVID Adjust",GOLD)]:
+            offset = j if recent else j+2
+            colno = chart_col+offset
+            chart.add_series({"name":name, "categories":["Daily", FIRST+start-1, 0, end-1, 0],
                               "values":["Daily", FIRST+start-1, colno, end-1, colno],
                               "categories_data":(dates - pd.Timestamp("1899-12-30")).days.tolist(),
-                              "values_data":chart_data[field].iloc[start:].tolist(),
-                              "line":{"color":color,"width":width}})
+                              "values_data":chart_data.iloc[start:,offset].tolist(),
+                              "line":{"color":color,"width":1.8, "dash_type":"dash" if j else "solid"}})
         chart.set_title({"name":title_text, "name_font":{"name":"Calibri","size":13,"color":NAVY}})
         chart.set_x_axis({"date_axis":True,"num_format":"yyyy-mm" if recent else "yyyy",
                           "major_unit":6 if recent else 2,"major_unit_type":"months" if recent else "years",
                           "label_position":"low","num_font":{"size":9},"line":{"color":"#91A9B6"}})
         chart.set_y_axis({"num_format":"0.0", "major_gridlines":{"visible":True,
                           "line":{"color":"#DBE6EA"}},"num_font":{"size":10},"label_position":"low"})
-        chart.set_legend({"position":"bottom","font":{"size":10}} if recent else {"none":True})
+        chart.set_legend({"position":"bottom","font":{"size":10}})
         chart.set_chartarea({"border":{"none":True}})
-        chart.set_plotarea({"layout":{"x":0.07, "y":0.14, "width":0.88, "height":0.68 if recent else 0.76}})
+        chart.set_plotarea({"layout":{"x":0.07, "y":0.14, "width":0.88, "height":0.68}})
         chart.set_size({"width":1160, "height":385})
         chart.show_hidden_data()
         summary.insert_chart(anchor,chart,{"x_offset":10})
@@ -387,62 +427,47 @@ def write_excel(path, items, frames, daily, held, links, *, adjusted=False):
     start = max(earliest, daily.index.searchsorted(pd.Timestamp(CHART_START)))
     if start >= len(daily)-1:
         raise ValueError("CHART_START is too late.")
-    plot(max(start, daily.index.searchsorted(last-pd.DateOffset(years=3))), "A7",
-         "Recent readings    /    Daily score and trailing three months", True)
-    plot(start, "A24", "Longer history    /    Three-month average Z", False)
-    summary.merge_range("A41:L41",f"How to read the score    /    {version}",section)
-    for j, line in enumerate([
-        f"1     /     For each release, subtract the mean of the prior {window} valid inputs and divide by their sample standard deviation. The current bulletin stays out of its own history.",
-        "2     /     A positive reading indicates stronger activity relative to recent history. Each live series has one vote. New results replace older values. Quiet days keep the daily score unchanged.",
-        "3     /     The headline is the mean of daily scores from the day after the date three months earlier through today, including weekends. It starts after three complete months of daily coverage.",
-        "Trace a number     /     Open Daily, select a date and follow a component to its signed Z in Prints. Inputs lists each rule, first-print coverage and missing periods."
-    ],42):
-        summary.merge_range(j-1,0,j-1,11,line,note if j%2==0 else body)
-        summary.set_row(j-1,30)
-    # A real release makes the unit choice and rolling statistics traceable.
-    pay = frames["payroll_change"].iloc[-1]
-    r = int(pay.row)
-    summary.merge_range("A47:L47", "Worked example    /    Nonfarm payrolls     •     Jobs in thousands", section)
-    for j, heading, field, mask in [(0,"Reference","B",DATE), (2,"Release date","C",DATE),
-                                    (4,"Net jobs","D","#,##0"), (6,"Prior mean","I","0.0"),
-                                    (8,"Prior SD","J","0.0000"), (10,"Payroll Z","M",NUM)]:
-        summary.merge_range(47,j,47,j+1,heading,fmt(bold=True,bg_color="#E8F1F3",align="center"))
-        box = fmt(font_size=12, bold=True, align="center", num_format=mask,
-                  font_color=TEAL if j==10 else NAVY,bg_color="#F4F8FA")
-        summary.merge_range(48,j,48,j+1,"",box)
-        value = pay[{"B":"reference","C":"published","D":"value","I":"mean","J":"sd","M":"signed"}[field]]
-        if mask == DATE:
-            value = (value - pd.Timestamp("1899-12-30")).days
-        expr = "=(E49-G49)/I49" if j == 10 else f"=Prints!{field}{r}"
-        if pd.notna(value):
-            summary.write_formula(48,j,expr,box,float(value))
-    summary.set_row(48, 25)
-    summary.merge_range("A50:C50","",link)
-    summary.write_url("A50",f"internal:Prints!A{r}",link, "Trace payrolls in Prints →")
-    summary.merge_range("D50:L50", "Net jobs already measure the monthly change. Subtract the historical mean once and divide by the historical SD.", body)
-    summary.set_row(49,30)
-    summary.merge_range("A52:L52","Coverage and interpretation",section)
-    full = daily.index[daily.live.eq(len(items))]
-    message = (f"All 36 series first have scores on {full[0]:%Y-%m-%d}." if len(full)
-               else "No date has scores for all 36 series.")
-    summary.merge_range("A53:L53", f"{message} Only matched first prints and reviewed joint bulletins enter the score. A missing observation never becomes zero.", note)
-    summary.merge_range("A54:L54", f"{version}   /   {policy} All valid COVID releases receive their full scores.", body)
-    summary.set_row(52,29)
-    summary.set_row(53,33)
-    summary.print_area("A1:L54")
+    plot(max(start, daily.index.searchsorted(last-pd.DateOffset(years=3))), "A8",
+         "Daily average Z    /    Recent readings", True)
+    plot(start, "A25", "Three-month average Z    /    Full chart window", False)
+    summary.merge_range("A42:L42","Nonfarm payrolls    /    Same first release, two prior windows    •    Thousands of jobs",section)
+    for j, heading in enumerate(["Method","Release date","Net jobs","Prior mean","Prior SD","Payroll Z"]):
+        tile(43,j*2,2,heading,colheads[0])
+    for n, (tab, frame) in enumerate([("Raw",frames["payroll_change"]),
+                                      ("COVID Adjust",adjusted_frames["payroll_change"])],44):
+        pay = frame.iloc[-1]
+        r = int(pay.row)
+        tile(n,0,2,tab,link)
+        summary.write_url(n-1,0,f"internal:'{tab}'!A{r}",link,tab+" →")
+        summary.set_row(n-1,25)
+        for j, (field, value, mask) in enumerate([
+                ("C",(pay.published-pd.Timestamp("1899-12-30")).days,DATE),
+                ("D",pay.value,"#,##0"), ("I",pay["mean"],"0.00"), ("J",pay.sd,NUM), ("M",pay.signed,NUM)],1):
+            expr = f"'{tab}'!{field}{r}" if j<5 else f"=(E{n}-G{n})/I{n}"
+            if pd.notna(value):
+                tile(n,2*j,2,value,style(n,mask,"score" if n==44 else "ma"),expr)
+    summary.merge_range("A47:L47","How to trace the difference",section)
+    for n, line in enumerate([
+        f"Raw uses the prior {window} valid inputs. COVID Adjust skips March 2020 through December 2021 by reference period and reaches back to fill the same number of observations.",
+        "Both methods score releases during the pandemic. Compare columns I and J on the same row of each calculation tab. Column Q on COVID Adjust shows which inputs enter later estimates.",
+        "Daily compares the latest signed Z-scores. The three-month average includes weekends and all other quiet days. Inputs shows coverage, transformations and the latest gap for each indicator."
+    ],48):
+        summary.merge_range(n-1,0,n-1,11,line,note if n%2==0 else body)
+        summary.set_row(n-1,30)
+    summary.print_area("A1:L50")
     book.close()
 
 
 def main():
-    variants = [(OUTPUT, False), (ADJUSTED_OUTPUT, True)]
+    raw = calculate()
+    covid = calculate(adjusted=True)
     with TemporaryDirectory(dir=ROOT) as stage:
-        for target, adjusted in variants:
-            result = calculate(adjusted=adjusted)
-            print(target.name, result[2].iloc[[-1]].to_string(), sep="\n", flush=True)
-            write_excel(Path(stage) / target.name, *result, adjusted=adjusted)
-        for target, _ in variants:
-            (Path(stage) / target.name).replace(target)
-            print(f"Saved {target}")
+        path = Path(stage) / OUTPUT.name
+        write_excel(path, raw, covid)
+        path.replace(OUTPUT)
+    for name, result in [("Raw", raw), ("COVID Adjust", covid)]:
+        print(name, result[2].iloc[[-1]].to_string(), sep="\n")
+    print(f"Saved {OUTPUT}")
 
 
 if __name__ == "__main__":
