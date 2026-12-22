@@ -1,10 +1,9 @@
-"""Download two daily Bloomberg series and draw one Excel chart."""
+"""Run with Bloomberg Desktop signed in. Requires blpapi, pandas and XlsxWriter."""
 from datetime import date
 from pathlib import Path
 
+import blpapi
 import pandas as pd
-import xbbg  # Tested with xbbg 1.9.0
-from xbbg import blp
 
 FED = "BENLPFED Index"      # Bloomberg Economics Fed Speak
 SWAP = "USSWIT1 Curncy"    # USD zero-coupon inflation swap, 1 year
@@ -15,10 +14,46 @@ OUTPUT = Path(__file__).with_name("Fed Speak vs 1Y Inflation Swap - Full History
 
 
 def pull():
-    xbbg.configure(key_column="security")
-    raw = blp.bdh([FED, SWAP], FIELD, start_date=START, end_date=END, backend="pandas")
-    if set(raw["security"]) != {FED, SWAP} or not raw["field"].eq(FIELD).all():
-        raise ValueError("Check Bloomberg tickers, field and permissions.")
+    session = blpapi.Session()
+    rows = []
+    try:
+        if not session.start() or not session.openService("//blp/refdata"):
+            raise ConnectionError("Sign in to Bloomberg Desktop and check API access.")
+        request = session.getService("//blp/refdata").createRequest("HistoricalDataRequest")
+        for ticker in (FED, SWAP):
+            request.append("securities", ticker)
+        request.append("fields", FIELD)
+        request.set("startDate", START)
+        request.set("endDate", END)
+        request.set("periodicitySelection", "DAILY")
+        request.set("nonTradingDayFillOption", "ACTIVE_DAYS_ONLY")
+        session.sendRequest(request)
+
+        # Bloomberg may split the two histories across several responses.
+        while True:
+            event = session.nextEvent(30000)
+            kind = event.eventType()
+            if kind == blpapi.Event.TIMEOUT:
+                raise TimeoutError("Bloomberg did not respond within 30 seconds.")
+            if kind == blpapi.Event.REQUEST_STATUS:
+                raise RuntimeError("Bloomberg request failed: " + " ".join(map(str, event)))
+            if kind not in (blpapi.Event.PARTIAL_RESPONSE, blpapi.Event.RESPONSE):
+                continue
+            for msg in event:
+                data = msg.toPy().get("securityData", {})
+                if not data or data.get("securityError") or data.get("fieldExceptions"):
+                    raise RuntimeError(str(msg))
+                for row in data["fieldData"]:
+                    if row.get(FIELD) is not None:
+                        rows.append((row["date"], data["security"], row[FIELD]))
+            if kind == blpapi.Event.RESPONSE:
+                break
+    finally:
+        session.stop()
+
+    raw = pd.DataFrame(rows, columns=["date", "security", "value"])
+    if set(raw["security"]) != {FED, SWAP}:
+        raise ValueError(f"Check Bloomberg coverage. Received {raw['security'].unique()}")
     # Match observations by date. No smoothing, date shift or forward fill.
     df = raw.pivot(index="date", columns="security", values="value")
     return df[[FED, SWAP]].sort_index().rename_axis("Date")
