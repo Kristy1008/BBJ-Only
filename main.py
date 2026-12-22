@@ -2,18 +2,17 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import activity_index
 import numpy as np
 import pandas as pd
 import xlsxwriter
-from xlsxwriter.utility import xl_col_to_name
 
 from pull_data import ACCEPT, BENCHMARK, BENCHMARK_CACHE, CACHE, ROOT, check_snapshot, universe
 
 # Change these settings here and rerun main.py. No new pull is needed.
 START = "2006-01-01"
 HISTORY_YEARS = 5
-CHART_START = "2006-01-01"
-OUTPUT = ROOT / "US Activity - Raw.xlsx"
+OUTPUT = ROOT / "US Activity - Z Index - Review.xlsx"
 MAX_AGE = {"Monthly": 92, "Weekly": 28}
 FIRST = 6  # Excel row of first record in each detail sheet
 
@@ -91,47 +90,12 @@ def release_scores(records, info):
     f[["lo", "hi", "n", "mean", "sd"]] = pd.DataFrame(stats)
     eligible = f.n.eq(window) & f.sd.gt(0) & f.x.notna()
     f["z"] = (f.x - f["mean"]) / f.sd.where(eligible)
-    f["signed"] = info.sign * f.z
+    # Only the release contribution is bounded. Future rolling fits still see the original x.
+    f["signed_raw"] = info.sign * f.z
+    f["signed"] = f.signed_raw.clip(-activity_index.CAP, activity_index.CAP)
     if not f.z.notna().any():
         raise ValueError(f"History too short for {info.ticker}. Check the pull or window.")
     return f
-
-
-def daily_scores(frames, items, dates):
-    """One equal vote per active indicator. Replacement only, no accumulation."""
-    # Use a shared calendar including pre-start releases to initialize the first day.
-    last, rows = {}, {}
-    for k, f in frames.items():
-        updates = f.dropna(subset=["signed"]).drop_duplicates("published", keep="last")
-        last[k] = updates.set_index("published").signed
-        rows[k] = updates.set_index("published").row
-    events = pd.DataFrame(last).sort_index()
-    addresses = pd.DataFrame(rows).reindex(events.index)
-    clock = events.index.union(dates).sort_values()
-    # Age is a disclosure only. A score stays live until the next valid print.
-    held = events.reindex(clock).ffill().loc[dates]
-    links = addresses.reindex(clock).ffill().loc[dates]
-    daily = pd.DataFrame(index=dates)
-    daily["stale"] = 0
-    for k in frames:
-        released = events[k].dropna().index
-        last_day = pd.Series(released, index=released).reindex(dates, method="ffill")
-        age = (dates.to_series() - last_day).dt.days
-        daily["stale"] += age.gt(MAX_AGE[items.at[k, "frequency"]]).astype(int)
-    daily["avg"] = held.mean(axis=1)
-    daily["live"] = held.count(axis=1)
-    daily["updates"] = events.reindex(dates).count(axis=1)
-    # An exact calendar window (t minus three months, t], weekends included.
-    left = dates - pd.DateOffset(months=3)
-    daily["first"] = dates.searchsorted(left, side="right")
-    daily["three"] = [daily.avg.iloc[j:i+1].mean() if left[i] >= dates[0]-pd.Timedelta(days=1)
-                      else np.nan for i, j in enumerate(daily["first"])]
-    if daily.live.min() == 0 or pd.isna(daily.three.iloc[-1]):
-        raise ValueError("Select a date range with live inputs and three months of daily scores.")
-    quiet = daily.updates.eq(0) & (daily.index > dates[0])
-    if not held.diff().fillna(0).loc[quiet].eq(0).all().all() or daily.live.diff().loc[quiet].ne(0).any():
-        raise ValueError("A quiet day changed the daily composite.")
-    return daily, held, links
 
 
 def calculate():
@@ -156,8 +120,7 @@ def calculate():
         frames[k] = frame
         row += len(frame)
     grid = pd.date_range(START, end, name="Date")
-    daily, held, links = daily_scores(frames, items, grid)
-    return items, frames, daily, held, links
+    return items, frames, grid
 
 
 NAVY = "#123449"
@@ -190,7 +153,7 @@ def input_description(info):
 
 
 def load_benchmark(dates):
-    """Align actual Bloomberg dates only. Blank dates stay blank in Daily."""
+    """Align actual Bloomberg dates only. Blank quotes stay blank in Index column BF."""
     if not BENCHMARK_CACHE.exists():
         raise FileNotFoundError("Run python pull_data.py --benchmark-only before building the charts.")
     quotes = pd.read_parquet(BENCHMARK_CACHE)
@@ -202,19 +165,12 @@ def load_benchmark(dates):
 
 
 def write_excel(path, raw):
-    items, frames, daily, held, links = raw
-    if not items.indicator.str.casefold().is_unique:
-        raise ValueError("Indicator names must be unique for the Excel sign lookup.")
-    benchmark = load_benchmark(daily.index)
-    start = daily.index.searchsorted(pd.Timestamp(CHART_START))
-    three_start = max(start, daily.index.get_loc(daily.three.first_valid_index()))
-    if three_start >= len(daily)-1 or benchmark.iloc[three_start:].count() < 2:
-        raise ValueError("Check CHART_START and Bloomberg index coverage for the overlay.")
-    component_start = 5
-    component_end = component_start + len(items) - 1
+    items, frames, dates = raw
+    benchmark = load_benchmark(dates)
+    model = activity_index.build(items, frames, dates)
     book = xlsxwriter.Workbook(str(path), {"tmpdir": str(path.parent), "strings_to_urls": False})
-    summary, days, quality, prints = [
-        book.add_worksheet(n) for n in ("Summary", "Daily", "Data Quality", "Raw")]
+    summary, days, changes, acceleration, log, quality, prints = [
+        book.add_worksheet(n) for n in ("Summary", "Z Calculation", "Changes", "Acceleration", "Release Log", "Data Quality", "Raw")]
     book.set_properties({"title": "US economic activity", "author": "Economic Research"})
 
     def fmt(**kw):
@@ -275,28 +231,15 @@ def write_excel(path, raw):
             sheet.repeat_rows(0, 4)
             sheet.set_row(4, 40)
 
-    end = FIRST + len(daily) - 1
-    last = daily.index[-1]
+    last = dates[-1]
     window = f"{HISTORY_YEARS*12} monthly or {HISTORY_YEARS*52} weekly"
-    stale_col = component_end + 1
-    benchmark_col = stale_col + 1
-    setup(days, "02    /    Daily scores",
-          "Each indicator holds its last score. Column AQ shows Bloomberg observations only and has no weight in the score.",
-          ["Date", "Daily Z", "3M average Z", "Live inputs", "Updates", *items.indicator, "Stale scores held",
-           f"Bloomberg ECO US Surprise Index\n{BENCHMARK}  /  PX_LAST"],
-          [17, 19, 18, 14, 14] + [22]*len(items) + [16, 32], 3, {1:1, 2:2, benchmark_col:2}, 7,
-          [(0,"Summary"), (1,"Data Quality"), (2,"Raw")])
-    days.set_row(4, 60)
-    days.autofilter(4, 0, end-1, benchmark_col)
-    days.print_area(f"A1:E{end}")
-
     setup(quality, "03    /    Data Quality     •     Release coverage and calculations",
           f"Bloomberg through {last:%d %b %Y}. Dates cover accepted releases including warm-up history. Click an indicator to inspect its latest release.",
           ["Indicator → Raw", "Bloomberg ticker", "Frequency", "First release date", "Last release date",
            "Initial value used?", "Treatment", "Input to historical Z-score", "Z sign", "Print unit",
-           "First Z date", "Latest live Z", "Accepted prints", "Missing standalone prints", "Revised scale (PX_LAST)", "Same-day prior months", "Score status"],
+           "First Z date", "Latest capped Z", "Accepted prints", "Missing standalone prints", "Revised scale (PX_LAST)", "Same-day prior months", "Last score age"],
           [37,21,13,16,16,19,20,35,10,16,16,14,12,29,22,24,18], 1, {5:1,6:1,11:1,14:2}, 12,
-          [(0,"Summary"), (1,"Daily"), (2,"Raw")])
+          [(0,"Summary"), (1,"Z Calculation"), (2,"Raw")])
     bottom = FIRST + len(items) - 1
     quality.autofilter(4, 0, bottom-1, 16)
     quality.set_paper(8)
@@ -324,7 +267,8 @@ def write_excel(path, raw):
         put(quality,i,8,info.sign,'+0;[Red]-0;0')
         put(quality,i,9,info.unit,kind="wrap")
         put(quality,i,10,scored.published,DATE,f"Raw!$C${int(scored.row)}")
-        put(quality,i,11,held[key].iat[-1],NUM,f"Daily!${xl_col_to_name(component_start+pos)}${end}","score")
+        scored_last = f.loc[f.signed.notna()].iloc[-1]
+        put(quality,i,11,scored_last.signed,NUM,f"Raw!M{int(scored_last.row)}","score")
         put(quality,i,12,len(f),"#,##0",f"COUNT(Raw!$C${base}:$C${latest})")
         seq = pd.PeriodIndex(f.reference, freq="W-FRI" if info.frequency=="Weekly" else "M")
         missing = pd.period_range(seq[0],seq[-1],freq=seq.freq).difference(seq)
@@ -342,7 +286,7 @@ def write_excel(path, raw):
         "Release dates and first values    /    ACTUAL_RELEASE with ECO_RELEASE_DT. We check a second request by release date. For joint bulletins the latest period confirms the date. Known revised prints are excluded.",
         "Employment    /    The midpoint averages the prior level and the implied new level. Only the prior level uses revised PX_LAST. ADP uses BLS private payrolls as a proxy. All employment figures use thousands of jobs.",
         "Prior values    /    A missing preliminary permit level can use the same bulletin’s verified Default figure as the denominator only. Otherwise a single delayed print uses the last available print. See Raw columns U–W for the span.",
-        "Daily rule    /    Hold the latest valid score until replaced. After 92 days for monthly data or 28 days for weekly data, flag the score as stale and keep its weight. Only the latest valid period in each bulletin updates Daily.",
+        "Index rule    /    Count each release once. Every eligible period in a joint bulletin contributes once. A quiet day keeps the index level. Each signed Z is capped at ±3. Weekly claims contribute one quarter after the cap.",
     ]
     for i, line in enumerate(notes, bottom+1):
         quality.merge_range(i-1,0,i-1,16,line,note if i%2 else body)
@@ -350,19 +294,20 @@ def write_excel(path, raw):
     quality.print_area(f"A1:Q{bottom+len(notes)}")
 
     setup(prints, "04    /    Raw     •     Release calculations",
-          f"Each score uses {window} valid inputs published before the current bulletin. Column G supplies the rolling history.",
+          f"Each score uses {window} valid inputs published before the current bulletin. G keeps the original inputs. M caps each signed Z at ±3 before weighting.",
           ["Indicator", "Reference period", "Actual release date", "First value", "Prior value¹",
-           "Rule", "Input x", "Prior count", "Prior mean", "Sample SD", "Z before sign", "Sign", "Signed Z",
-           "Stage", "Date check", "Use in daily series", "Implied jobs (000s)",
+           "Rule", "Input x", "Prior count", "Prior mean", "Sample SD", "Raw Z before sign", "Sign", "Capped signed Z",
+           "Stage", "Date check", "Index eligibility", "Implied jobs (000s)",
            "Employment scale | PX_LAST", "Prior level reference", "Midpoint jobs (000s)",
            "Prior source", "Prior reference period", "Span (months or weeks)"],
           [37,16,16,15,15,15,15,11,14,14,13,9,14,13,14,23,18,23,17,19,26,18,15],
-          3, {6:1,10:1,12:1}, 13, [(0,"Summary"),(1,"Daily"),(2,"Data Quality")])
+          3, {6:1,10:1,12:1}, 13, [(0,"Summary"),(1,"Z Calculation"),(2,"Data Quality")])
     prints.merge_range("D3:M3", "¹ For payrolls, E holds the revised prior level. Q–T explain the midpoint. U–W show the source and period of each comparison.", body)
     prints.autofilter(4, 0, sum(map(len,frames.values()))+FIRST-2, 22)
     # Match by indicator name so sorting Data Quality never changes score directions.
     names = f"'Data Quality'!$A${FIRST}:$A${bottom}"
     signs = f"'Data Quality'!$I${FIRST}:$I${bottom}"
+    event_rows = set(model["events"].row)
     for key, info in items.iterrows():
         f = frames[key]
         base, latest = int(f.row.iat[0]), int(f.row.iat[-1])
@@ -403,7 +348,7 @@ def write_excel(path, raw):
                 put(prints,n,7,0,"0")
             put(prints,n,10,r.z,NUM,f"(G{n}-I{n})/J{n}")
             put(prints,n,11,info.sign,"0",f"INDEX({signs},MATCH(A{n},{names},0))")
-            put(prints,n,12,r.signed,NUM,f"K{n}*L{n}","score")
+            put(prints,n,12,r.signed,NUM,f"MAX(-'Z Calculation'!$D$4,MIN('Z Calculation'!$D$4,K{n}*L{n}))","score")
             put(prints,n,13,r.stage)
             put(prints,n,14,r.status)
             state = "Update"
@@ -411,79 +356,14 @@ def write_excel(path, raw):
                 state = "No usable prior"
             elif pd.isna(r.signed):
                 state = "Warm-up" if r.n < HISTORY_YEARS*(52 if info.frequency=="Weekly" else 12) else "Zero SD"
-            elif n < latest and f.published.iat[r.Index+1] == r.published:
-                state = "Earlier in bulletin"
+            elif r.published < dates[0]:
+                state = "Pre-base history"
+            elif n not in event_rows:
+                raise ValueError(f"Unlogged eligible release at Raw row {n}")
             put(prints,n,15,state)
-    matrix, refs = held.to_numpy(), links.to_numpy()
-    for h, point in enumerate(daily.itertuples()):
-        n = FIRST + h
-        put(days,n,0,point.Index,DATE)
-        span = f"{xl_col_to_name(component_start)}{n}:{xl_col_to_name(component_end)}{n}"
-        put(days,n,1,point.avg,NUM,f"AVERAGE({span})","score")
-        put(days,n,2,point.three,NUM,f"AVERAGE(B{FIRST+point.first}:B{n})","ma")
-        put(days,n,3,point.live,"0",f"COUNT({span})")
-        put(days,n,4,point.updates,"0")
-        put(days,n,stale_col,point.stale,"0",kind="warn" if point.stale else "plain")
-        put(days,n,benchmark_col,benchmark.iat[h],NUM,kind="source")
-        for j, target in enumerate(refs[h]):
-            if np.isfinite(target):
-                put(days,n,component_start+j,matrix[h,j],NUM,f"Raw!M{int(target)}")
-
-    # Summary contains just the two native Excel charts.
-    summary.hide_gridlines(2)
-    summary.set_tab_color(TEAL)
-    summary.set_zoom(85)
-    summary.set_landscape()
-    summary.set_paper(9)
-    summary.set_margins(.25, .25, .25, .25)
-    summary.set_column("A:L", 14)
-    summary.set_default_row(18)
-    summary.fit_to_pages(1, 1)
-    summary.center_horizontally()
-    summary.print_area("A1:L36")
-
-    def plot(first, anchor, overlay=False):
-        chart = book.add_chart({"type":"line"})
-        dates = daily.index[first:]
-        categories = ["Daily", FIRST+first-1, 0, end-1, 0]
-        serials = (dates - pd.Timestamp("1899-12-30")).days.tolist()
-
-        def line(label, col, data, color, width):
-            chart.add_series({
-                "name":label, "categories":categories, "categories_data":serials,
-                "values":["Daily", FIRST+first-1, col, end-1, col],
-                "values_data":[None if pd.isna(v) else float(v) for v in data.iloc[first:]],
-                "line":{"color":color, "width":width},
-            })
-
-        if overlay:
-            # Share a zero line. The two unscaled series have comparable typical ranges.
-            line(f"Bloomberg ECO US Surprise Index  /  {BENCHMARK}", benchmark_col,
-                 benchmark, GOLD, 1.15)
-            line("Three-month average Z", 2, daily.three, TEAL, 1.8)
-            chart.show_blanks_as("span")
-            chart.set_legend({"position":"bottom", "font":{"name":"Calibri", "size":11}})
-            heading = "US activity and Bloomberg economic surprises"
-        else:
-            line("Daily average Z", 1, daily.avg, TEAL, 1.8)
-            chart.set_legend({"none":True})
-            heading = "US economic activity   /   Daily average Z"
-        chart.set_title({"name":heading, "name_font":{"name":"Calibri","size":14,"color":NAVY}})
-        chart.set_x_axis({"date_axis":True, "num_format":"yyyy",
-                          "major_unit":2, "major_unit_type":"years",
-                          "label_position":"low", "num_font":{"size":10}, "line":{"color":"#91A9B6"}})
-        chart.set_y_axis({"num_format":"0.0", "major_gridlines":{"visible":True,
-                          "line":{"color":"#DBE6EA"}}, "num_font":{"size":10,"color":NAVY},
-                          "label_position":"low"})
-        chart.set_chartarea({"border":{"none":True}})
-        chart.set_plotarea({"layout":{"x":0.07, "y":0.13, "width":0.86, "height":0.66 if overlay else 0.74}})
-        chart.set_size({"width":1160, "height":476 if overlay else 350})
-        chart.show_hidden_data()
-        summary.insert_chart(anchor,chart,{"x_offset":10, "y_offset":5})
-
-    plot(start, "A1")
-    plot(three_start, "A16", overlay=True)
+    activity_index.write_report(book, model, items, benchmark)
     book.close()
+    activity_index.report_latest(model)
 
 
 def main():
@@ -491,9 +371,8 @@ def main():
     with TemporaryDirectory(dir=ROOT) as stage:
         path = Path(stage) / OUTPUT.name
         write_excel(path, raw)
-        path.replace(OUTPUT)
-    print("Raw", raw[2].iloc[[-1]].to_string(), sep="\n")
-    print(f"Raw score workbook saved to {OUTPUT}")
+        saved = activity_index.publish(path, OUTPUT)
+    print(f"Z index workbook saved to {saved}")
 
 
 if __name__ == "__main__":

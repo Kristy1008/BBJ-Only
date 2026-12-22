@@ -1,23 +1,22 @@
-"""Compare two daily scores on the existing BBJ-Only cache. Run after pull_data.py."""
+"""Compare two base-100 release indices on the existing BBJ-Only cache. Run after pull_data.py."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import json
 
 import numpy as np
 import pandas as pd
 import xlsxwriter
 from xlsxwriter.utility import xl_col_to_name as col
-from plotly.offline import get_plotlyjs
 
 import main as raw
+import activity_index
+from activity_index import GROUP_OF
 
-BASE = raw.ROOT / "US Activity - LEI vs Average Z"
+BASE = raw.ROOT / "US Activity - Z vs LEI Index - Review"
 METHOD = "https://www.conference-board.org/data/bci/index.cfm?id=2154"
 START, END = "2006-01-01", "2025-12-31"
 # Inclusive reference dates, used only to fit the fixed LEI-style parameters.
 LEI_EXCLUSION = ("2020-03-01", "2021-12-31")
 FIRST = raw.FIRST
-
 
 def checked_zip(*columns):
     """Check Excel layout sizes before pairing columns, including on Python 3.9."""
@@ -30,7 +29,7 @@ def checked_zip(*columns):
 def calibration_note():
     span = " to ".join(pd.Timestamp(day).strftime("%b %Y") for day in LEI_EXCLUSION)
     return (f"LEI-style input SDs and survey means and SDs exclude {span} from the fixed "
-            f"{START[:4]}–{END[:4]} sample. Rolling Average Z and daily scores retain those months.")
+            f"{START[:4]}–{END[:4]} sample. Rolling Z and the daily indices include those releases.")
 
 
 def lei_input(key, info, f):
@@ -75,71 +74,21 @@ def lei_input(key, info, f):
         raise ValueError(f"Missing volatility or live score for {key}")
     if rule == "Standardized survey level":
         np.testing.assert_allclose([sigma, sigma_full], 1, atol=1e-12)
-    f["directional"] = info.sign * x
-    return dict(rule=rule, n=fit.sum(), start=f.reference[fit].min(), end=f.reference[fit].max(),
+    # Estimate the bounds from the same unmodified transformed inputs used for weights.
+    center = x[fit].mean()
+    lower, upper = center - activity_index.CAP * sigma, center + activity_index.CAP * sigma
+    f["bounded"] = x.clip(lower, upper)
+    f["directional"] = info.sign * f.bounded
+    return dict(rule=rule, center=center, lower=lower, upper=upper, n=fit.sum(), start=f.reference[fit].min(), end=f.reference[fit].max(),
                 mean=v[fit].mean(), sd=v[fit].std(), sigma=sigma, inv=1/sigma, sigma_full=sigma_full)
 
 
-def add_acceleration(frames, daily, links, st):
-    """Difference signed scores by reference period before holding them on the calendar."""
-    z_changes, x_changes = {}, {}
-    for k, f in frames.items():
-        # For a joint bulletin the newest period uses the earlier period in that
-        # same bulletin. Do not take a difference across forward-filled days.
-        valid = f.loc[f.signed.notna()]
-        f["prev_row"] = valid.row.shift()
-        f["prev_ref"] = valid.reference.shift()
-        f["dz"] = valid.signed.diff()
-        f["dx"] = valid.directional.diff()
-        indexed = f.set_index("row")
-        z_changes[k] = links[k].map(indexed.dz)
-        x_changes[k] = links[k].map(indexed.dx)
-
-    dz, dx = pd.DataFrame(z_changes), pd.DataFrame(x_changes)
-    pd.testing.assert_frame_equal(dz.notna(), dx.notna())
-    daily["pairs"] = dz.count(axis=1)
-    daily["change_den"] = dx.notna().mul(st.inv).sum(axis=1)
-    if daily.pairs.min() < 1:
-        raise ValueError("Need at least one pair of scores at the start of the chart.")
-    daily["az"] = dz.mean(axis=1)
-    daily["ax"] = dx.mul(st.inv).sum(axis=1) / daily.change_den
-    for field in ("az", "ax"):
-        values = daily[field].to_numpy()
-        daily[field+"3"] = [values[j:i+1].mean() if pd.notna(daily.three.iat[i]) else np.nan
-                            for i, j in enumerate(daily["first"])]
-    quiet = daily.updates.eq(0) & (daily.index != daily.index[0])
-    np.testing.assert_allclose(daily[["az","ax"]].diff().loc[quiet], 0, atol=1e-12)
-    return dz, dx
-
-
 def calculate():
-    items, frames, daily, z, links = raw.calculate()
-    if len(items) != 36:
-        raise ValueError("Expected the 36 BBJ-Only series.")
-    stats, inputs = {}, {}
-    for k, info in items.iterrows():
-        f = frames[k]
-        stats[k] = lei_input(k, info, f)
-        # Use identical as-of release rows for both scores, including joint bulletins.
-        inputs[k] = links[k].map(f.set_index("row").directional)
+    items, frames, dates = raw.calculate()
+    stats = {k: lei_input(k, info, frames[k]) for k, info in items.iterrows()}
     st = pd.DataFrame.from_dict(stats, orient="index")
-    x = pd.DataFrame(inputs)
-    pd.testing.assert_frame_equal(x.notna(), z.notna())
-    active = x.notna().mul(st.inv)
-    daily["den"] = active.sum(axis=1)
-    weights = active.div(daily.den, axis=0)
-    np.testing.assert_allclose(weights.sum(axis=1), 1)
-    daily["lei"] = (x * weights).sum(axis=1)
-    daily["lei3"] = [daily.lei.iloc[j:i+1].mean() if pd.notna(daily.three.iat[i]) else np.nan
-                     for i, j in enumerate(daily["first"])]
-    quiet = daily.updates.eq(0) & (daily.index != daily.index[0])
-    np.testing.assert_allclose(daily.lei.diff()[quiet], 0, atol=1e-12)
-    dz, dx = add_acceleration(frames, daily, links, st)
-    # External overlay only. Quotes never participate in the composites.
-    daily["bbg"] = raw.load_benchmark(daily.index)
-    if daily.loc[daily.three.notna(), "bbg"].count() < 2:
-        raise ValueError(f"Insufficient matched dates for {raw.BENCHMARK}.")
-    return items, frames, daily, z, links, st, x, weights, dz, dx
+    model = activity_index.build(items, frames, dates, st)
+    return items, frames, st, model, raw.load_benchmark(dates)
 
 
 # Independent agency releases in the same units as the Bloomberg input.
@@ -162,18 +111,18 @@ CHECKS = [
     ("PERMIT","2025-04-30","2025-05-16",1412,"Census / HUD",
      "https://www.census.gov/construction/nrc/pdf/newresconst_202504.pdf", "Preliminary authorizations, seasonally adjusted annual rate."),
     ("payroll_change","2025-10-31","2025-12-16",-105,"BLS",
-     "https://www.bls.gov/news.release/archives/empsit_12162025.htm", "Joint release, total nonfarm row. October enters the history."),
+     "https://www.bls.gov/news.release/archives/empsit_12162025.htm", "Joint release, total nonfarm row. October and November both contribute on December 16."),
     ("payroll_change","2025-11-30","2025-12-16",64,"BLS",
-     "https://www.bls.gov/news.release/archives/empsit_12162025.htm", "Joint release. November sets the December 16 daily score."),
+     "https://www.bls.gov/news.release/archives/empsit_12162025.htm", "Both October and November enter the December 16 index"),
 ]
 
 
 def excel(path, data):
-    items, frames, d, z, links, st, x, weights, dz, dx = data
-    end, last = FIRST + len(d) - 1, d.index[-1]
+    items, frames, st, model, benchmark = data
     book = xlsxwriter.Workbook(path, {"strings_to_urls": False})
-    summary, accel, daily, prints, lei, ws, checks = [book.add_worksheet(n) for n in
-        ("Summary", "Acceleration", "Comparison", "Raw", "LEI", "Weights", "Spot Checks")]
+    summary, daily, lei_index, changes, acceleration, log, prints, lei, ws, checks = [
+        book.add_worksheet(n) for n in ("Summary", "Z Calculation", "LEI Calculation", "Changes", "Acceleration", "Release Log",
+                                         "Raw", "LEI", "Weights", "Spot Checks")]
     navy, teal, orange = "#15354B", "#007875", "#BA531B"
     num, pct, date = "0.0000;[Red](0.0000);0.0000", "0.00%", "yyyy-mm-dd"
 
@@ -212,7 +161,7 @@ def excel(path, data):
         sh.set_zoom(85)
         sh.set_landscape()
         sh.set_margins(.25,.25,.25,.25)
-        sh.fit_to_pages(1, 1 if sh in (summary, accel, ws) else 0)
+        sh.fit_to_pages(1, 1 if sh in (summary, changes, ws) else 0)
         sh.set_default_row(18)
 
     def setup(sh, text, note, columns, widths, colors):
@@ -221,7 +170,7 @@ def excel(path, data):
         sh.merge_range("A2:H2", note, bar)
         sh.set_row(1, 35)
         for j, dest in enumerate(book.worksheets()):
-            sh.write_url(2, j, f"internal:{dest.name}!A1", link, dest.name)
+            sh.write_url(2, j, f"internal:'{dest.name}'!A1", link, {"Z Calculation":"Z Calc", "LEI Calculation":"LEI Calc", "Acceleration":"Accel.", "Release Log":"Log", "Spot Checks":"Checks"}.get(dest.name, dest.name))
         sh.freeze_panes(FIRST-1, 1)
         sh.repeat_rows(0, FIRST-2)
         sh.set_row(FIRST-2, 50)
@@ -229,79 +178,60 @@ def excel(path, data):
             sh.set_column(j,j,wid)
             sh.write(FIRST-2,j,name,heads[colors.get(j,0)])
 
-    count = len(items)
-    start_a, start_b, start_dz, start_dx = [15 + j * count for j in range(4)]
-    setup(daily, "01    /    Daily comparison     •     Raw vs LEI-style",
-          "Latest valid release held until replaced. Both methods use the same active inputs. The three-month mean includes every calendar day after the date three months earlier.",
-          ["Date","Raw • Average Z","LEI-style","Raw • 3M","LEI-style • 3M","Active","Updates","Sum of live inverse SDs",
-           "Average ΔZ","LEI-style Δ","3M average ΔZ","3M LEI-style Δ","Paired inputs","Paired inverse SD sum",f"Bloomberg US Economic Surprise\n{raw.BENCHMARK}",
-           *list(items.indicator)*4], [17,16,16,16,16,12,12,17,15,15,15,15,13,16,26]+[24]*count*4,
-          {1:1,2:2,3:1,4:2,8:1,9:2,10:1,11:2,**{j:1+(j-start_a)//count%2 for j in range(start_a,start_dx+count)}})
-    daily.outline_settings(True,True,False,True)
-    daily.set_column(start_a,start_dx+count-1,24,None,{"level":1,"hidden":True})
-    daily.set_column(14,14,26,None,{"collapsed":True})
-    daily.merge_range(3,start_a,3,start_b-1,"Average Z   /   Signed Z by indicator",heads[1])
-    daily.merge_range(3,start_dz,3,start_dx-1,"Acceleration   /   Change in signed Z",heads[1])
-    daily.merge_range("A4:H4","Levels    /    Expand the grouped columns for inputs and inverse SDs.",heads[0])
-    daily.merge_range("I4:N4","Acceleration    /    Latest change by release",heads[0])
-    daily.write("O4","Benchmark only",fmt(bg_color="#4852A4",bold=True,font_color="white",align="center"))
-    daily.autofilter(4,0,end-1, start_dx+count-1)
-    daily.print_area(f"A1:O{end}")
-
-    setup(ws, f"04    /    Weights and contributions     •     {last:%d %b %Y}",
-          "Click an indicator for Raw or its treatment for LEI. LEI-style weights equal inverse SD divided by the live sum. The Average Z weight is 1 divided by the live count.",
-          ["Indicator","Sign","LEI-style treatment","SD of input","Inverse SD","LEI-style weight","Signed Z","Z contribution",
-           "Signed LEI input","LEI contribution","Fit count","Survey mean","Survey SD","Fit start","Fit end",
-           "Bloomberg ticker","Average Z treatment","Payroll denominator","Release date","Print unit","Change in Z","ΔZ contribution","Change in LEI input","Paired LEI weight","LEI Δ contribution"],
-          [37,10,28,14,14,15,14,15,15,16,12,14,14,16,16,22,21,22,16,18,16,16,16,16,16],
-          {5:2,6:1,7:1,8:2,9:2,16:1,20:1,21:1,22:2,23:2,24:2})
+    setup(ws, "LEI-style   /   Fixed weights and input volatility",
+          "D and U use untrimmed calibration inputs. V and W bound each release before weighting. F is the full weight before the weekly adjustment.",
+          ["Indicator","Sign","LEI-style treatment","SD of input","Inverse SD","Full weight","Within group","Group weight",
+           "Group","Frequency","Fit count","Survey mean","Survey SD","Fit start","Fit end",
+           "Bloomberg ticker","Z treatment","Payroll denominator","Latest print date","Print unit","Fit input mean","Lower bound","Upper bound"],
+          [37,10,28,14,14,15,15,16,40,16,12,14,14,16,16,22,21,22,16,18,16,16,16],{5:2,6:2,7:2,16:1})
     ws.set_paper(8)
     ws.write_url("A4","internal:Weights!A51",link,"COVID weight comparison  ↓")
     ws.merge_range("B4:J4","Rows 51–97 compare fixed LEI-style weights and input volatility with and without the excluded period.",bar)
     setup(prints, "02    /    Raw     •     Rolling Z by release",
-          "Read D to I. The mean and sample SD use only earlier release days. Blank signed scores need more history or a valid input. The same row on LEI uses the same first print.",
-          ["Indicator","Reference date","Actual release","First print","Prior basis","Raw input","Rolling mean","Rolling SD","Signed Z","Z before sign","Sign","Prior inputs",
+          "J shows the original Z. I applies the sign and the ±3 cap. The rolling mean and SD use only earlier releases, without clipping the historical inputs.",
+          ["Indicator","Reference date","Actual release","First print","Prior basis","Raw input","Rolling mean","Rolling SD","Capped signed Z","Raw Z before sign","Sign","Prior inputs",
            "Raw treatment","Bloomberg match","Stage","Prior source","Print unit","Bloomberg ticker","Prior reference"],
           [36,16,16,15,15,15,15,15,15,15,10,12,18,15,13,24,16,22,16],
           {j:1 for j in (5,6,7,8,9)})
     setup(lei, "03    /    LEI-style     •     Transformed inputs and inverse volatility",
-          "A to E mirror Raw. J is the transformed input, L applies the sign and N gives the inverse SD before daily normalization. O and P contain only the fixed calibration sample.",
-          ["Indicator","Reference date","Actual release","First print","Prior basis","Last 4w","Prior 4w","Survey mean","Survey SD","LEI input","Sign","Signed input",
+          "J is the original input. T–V show its fixed mean and bounds. Y caps J at the mean ±3 SD. L applies the sign. O retains the original fit sample for weights.",
+          ["Indicator","Reference date","Actual release","First print","Prior basis","Last 4w","Prior 4w","Survey mean","Survey SD","Original LEI input","Sign","Capped signed input",
            "Input SD","Inverse SD","Fit input","Fit print","LEI-style treatment","Print unit","Bloomberg ticker"],
           [36,16,16,15,15,14,14,14,14,15,10,15,14,14,14,14,28,16,22],
           {j:2 for j in (9,11,12,13)})
     for sh, dest, color in [(prints,lei,1),(lei,prints,2)]:
-        for j, label in enumerate(["Previous signed score","Change in signed score","Previous reference"],19):
-            sh.write(4,j,label,heads[color])
-            sh.set_column(j,j,17)
         sh.set_tab_color([navy,teal,orange][color])
         sh.set_default_row(28)
-        sh.set_row(2,20)
+        sh.set_row(2,28)
         sh.set_row(3,20)
         sh.write_url("A4",f"internal:{dest.name}!A6",link,f"Open {dest.name} calculations")
-        sh.merge_range("B4:H4","Columns T–V show acceleration. Filter by indicator and keep the original row order.",bar)
-        sh.autofilter(4,0,sum(map(len,frames.values()))+FIRST-2,21)
+        sh.merge_range("B4:H4","Use Release Log for contributions by date. Keep the original row order.",bar)
+        sh.autofilter(4,0,sum(map(len,frames.values()))+FIRST-2,18 if sh == prints else 24)
         sh.print_area(f"A1:{'L' if sh == prints else 'N'}{sum(map(len,frames.values()))+FIRST-1}")
         sh.set_paper(8)
-    for j, label in enumerate(["Fit input incl. COVID","Survey print incl. COVID"],22):
+    for j, label in enumerate(["Fit input mean","Lower bound","Upper bound","Fit input incl. COVID",
+                               "Survey print incl. COVID","Capped input before sign"],19):
         lei.write(4,j,label,heads[0])
         lei.set_column(j,j,18)
     for pos, (k, info) in enumerate(items.iterrows()):
         f, stat, i = frames[k], st.loc[k], FIRST + pos
         a, b = int(f.row.iloc[0]), int(f.row.iloc[-1])
-        target = int(links[k].iat[-1])
-        ca, cb = col(start_a+pos), col(start_b+pos)
+        target = int(f.loc[f.signed.notna(), "row"].iat[-1])
         ws.set_row(i-1, 29)
         ws.write_url(i-1,0,f"internal:Raw!A{target}",link,info.indicator)
         cell(ws,i,1,info.sign,mask="+0;-0")
         ws.write_url(i-1,2,f"internal:LEI!A{target}",fmt(text_wrap=True,underline=1,font_color=orange,indent=1),stat.rule)
         cell(ws,i,3,stat.sigma,f"STDEV(LEI!O{a}:O{b})")
         cell(ws,i,4,stat.inv,f"1/D{i}")
-        cell(ws,i,5,weights[k].iat[-1],f"E{i}/Comparison!H{end}",pct,2)
-        cell(ws,i,6,z[k].iat[-1],f"Comparison!{ca}{end}",num,1)
-        cell(ws,i,7,z[k].iat[-1]/d.live.iat[-1],f"G{i}/Comparison!F{end}",num,1)
-        cell(ws,i,8,x[k].iat[-1],f"Comparison!{cb}{end}",num,2)
-        cell(ws,i,9,x[k].iat[-1]*weights[k].iat[-1],f"I{i}*F{i}",num,2)
+        cell(ws,i,20,stat.center,f"AVERAGE(LEI!O{a}:O{b})")
+        cell(ws,i,21,stat.lower,f"U{i}-'Z Calculation'!$D$4*D{i}")
+        cell(ws,i,22,stat.upper,f"U{i}+'Z Calculation'!$D$4*D{i}")
+        group = GROUP_OF[k]
+        cell(ws,i,5,stat.inv/st.inv.sum(),f"E{i}/SUM(E$6:E$41)",pct,2)
+        cell(ws,i,6,model["lei"]["within"][k],f"F{i}/H{i}",pct,2)
+        cell(ws,i,7,model["lei"]["weights"][group],f"SUMIF(I$6:I$41,I{i},F$6:F$41)",pct,2)
+        cell(ws,i,8,group,mask=None)
+        cell(ws,i,9,info.frequency,mask=None)
         cell(ws,i,10,stat.n,f"COUNT(LEI!O{a}:O{b})","0")
         survey = stat.rule == "Standardized survey level"
         if survey:
@@ -310,15 +240,6 @@ def excel(path, data):
         for j, val in enumerate([stat.start,stat.end,info.ticker,info["transform"],
                                  f.level_ticker.iat[0],f.published.iloc[target-a],info.unit],13):
             cell(ws,i,j,val,mask=date if j in (13,14,18) else None)
-        cell(daily,4,start_b+pos,stat.inv,f"Weights!E{i}",num,2)
-        cell(daily,4,start_dx+pos,stat.inv,f"Weights!E{i}",num,2)
-        if pd.notna(dz[k].iat[-1]):
-            cell(ws,i,20,dz[k].iat[-1],f"Comparison!{col(start_dz+pos)}{end}",num,1)
-            cell(ws,i,21,dz[k].iat[-1]/d.pairs.iat[-1],f"U{i}/Comparison!M{end}",num,1)
-            cell(ws,i,22,dx[k].iat[-1],f"Comparison!{col(start_dx+pos)}{end}",num,2)
-            pair_weight = stat.inv / d.change_den.iat[-1]
-            cell(ws,i,23,pair_weight,f"E{i}/Comparison!N{end}",pct,2)
-            cell(ws,i,24,dx[k].iat[-1]*pair_weight,f"W{i}*X{i}",num,2)
         sign = f"Weights!$B${i}"
         for row in f.itertuples():
             r = row.row
@@ -340,7 +261,7 @@ def excel(path, data):
                 cell(prints,r,6,row.mean,f"AVERAGE({roll})")
                 cell(prints,r,7,row.sd,f"STDEV({roll})")
                 cell(prints,r,11,row.n,f"COUNT({roll})","0")
-            cell(prints,r,8,row.signed,f"J{r}*K{r}",num,1)
+            cell(prints,r,8,row.signed,f"MAX(-'Z Calculation'!$D$4,MIN('Z Calculation'!$D$4,J{r}*K{r}))",num,1)
             cell(prints,r,9,row.z,f"(F{r}-G{r})/H{r}")
             cell(prints,r,10,info.sign,sign,"+0;-0")
             for j, val in enumerate([info["transform"],row.status,row.stage,row.prior_source,info.unit,info.ticker],12):
@@ -364,7 +285,11 @@ def excel(path, data):
                 expr = base
             cell(lei,r,9,row.lei_x,expr)
             cell(lei,r,10,info.sign,sign,"+0;-0")
-            cell(lei,r,11,row.directional,f"J{r}*K{r}",num,2)
+            cell(lei,r,19,stat.center,f"Weights!U{i}")
+            cell(lei,r,20,stat.lower,f"Weights!V{i}")
+            cell(lei,r,21,stat.upper,f"Weights!W{i}")
+            cell(lei,r,24,row.bounded,f"MAX(U{r},MIN(V{r},J{r}))",num,2)
+            cell(lei,r,11,row.directional,f"Y{r}*K{r}",num,2)
             cell(lei,r,12,stat.sigma,f"Weights!D{i}")
             cell(lei,r,13,stat.inv,f"1/M{r}")
             if row.fit:
@@ -379,23 +304,14 @@ def excel(path, data):
                 cell(lei,r,22,row.inclusive_x,inclusive_formula)
             for j, val in enumerate([stat.rule,info.unit,info.ticker],16):
                 cell(lei,r,j,val,mask=None)
-            if pd.notna(row.prev_row):
-                prev = int(row.prev_row)
-                for sh, letter, delta, ink, field in [(prints,"I",row.dz,1,"signed"),(lei,"L",row.dx,2,"directional")]:
-                    cell(sh,r,19,f.at[prev-a,field],f"{letter}{prev}")
-                    cell(sh,r,20,delta,f"{letter}{r}-T{r}",num,ink)
-                    serial = (row.prev_ref-pd.Timestamp("1899-12-30")).days
-                    cell(sh,r,21,serial,f"B{prev}",date)
-    ws.write("A42","Total contribution",heads[0])
-    for j,val,mask in [(5,1,pct),(7,d.avg.iat[-1],num),(9,d.lei.iat[-1],num),
-                       (21,d.az.iat[-1],num),(23,1,pct),(24,d.ax.iat[-1],num)]:
-        cell(ws,42,j,val,f"SUM({col(j)}6:{col(j)}41)",mask,1 if j in (7,21) else 2)
+    ws.write("A42","Full basket",heads[0])
+    cell(ws,42,5,1,"SUM(F6:F41)",pct,2)
     for i, text in enumerate([
         calibration_note(),
         "Levels use symmetric growth. A reported monthly change p in percent becomes 200p / (200 + p). The 10 survey levels use their fixed mean and SD. Weekly claims compare two four-week means.",
         "Payrolls use the first change divided by prior employment plus half the change. Revised BLS levels supply the denominators, including private payrolls as an ADP proxy.",
-        "A same-day prior can supply the permit growth base. The published LEI monthly change is one input in both baskets. The LEI-style score has no trend adjustment, chaining or rebasing.",
-        "Average Z uses the previous 60 monthly or 260 weekly inputs. For both methods the latest valid period in a joint bulletin replaces the old reading. Quiet days carry it forward."
+        "A same-day prior can supply the permit growth base. The published LEI monthly change is one input in both baskets. LEI-style compounds after capping each input at its fit mean ±3 SD.",
+        "Z uses the previous 60 monthly or 260 weekly inputs. Both methods include each valid period in a joint bulletin once. Quiet days preserve index levels."
     ],44):
         ws.merge_range(f"A{i}:J{i}",text,bar)
         ws.set_row(i-1,26)
@@ -458,39 +374,6 @@ def excel(path, data):
     ws.set_print_scale(73)
     ws.set_h_pagebreaks([50])
     ws.print_area("A1:J98")
-    refs, za, xb = links.to_numpy(), z.to_numpy(), x.to_numpy()
-    delta_z, delta_x = dz.to_numpy(), dx.to_numpy()
-    inv_delta = f"{col(start_dx)}$4:{col(start_dx+count-1)}$4"
-    inv = f"{col(start_b)}$4:{col(start_b+count-1)}$4"
-    for h, p in enumerate(d.itertuples()):
-        r = FIRST+h
-        rng = f"{col(start_a)}{r}:{col(start_b-1)}{r}"
-        bx = f"{col(start_b)}{r}:{col(start_b+count-1)}{r}"
-        cell(daily,r,0,p.Index,mask=date)
-        cell(daily,r,1,p.avg,f"AVERAGE({rng})",num,1)
-        cell(daily,r,2,p.lei,f"SUMPRODUCT({bx},{inv})/H{r}",num,2)
-        cell(daily,r,3,p.three,f"AVERAGE(B{FIRST+p.first}:B{r})",num,1)
-        cell(daily,r,4,p.lei3,f"AVERAGE(C{FIRST+p.first}:C{r})",num,2)
-        cell(daily,r,5,p.live,f"COUNT({rng})","0")
-        cell(daily,r,6,p.updates,mask="0")
-        cell(daily,r,7,p.den,f"SUMPRODUCT(--ISNUMBER({bx}),{inv})")
-        vz = f"{col(start_dz)}{r}:{col(start_dx-1)}{r}"
-        vx = f"{col(start_dx)}{r}:{col(start_dx+count-1)}{r}"
-        cell(daily,r,8,p.az,f"AVERAGE({vz})",num,1)
-        cell(daily,r,9,p.ax,f"SUMPRODUCT({vx},{inv_delta})/N{r}",num,2)
-        cell(daily,r,10,p.az3,f"AVERAGE(I{FIRST+p.first}:I{r})",num,1)
-        cell(daily,r,11,p.ax3,f"AVERAGE(J{FIRST+p.first}:J{r})",num,2)
-        cell(daily,r,12,p.pairs,f"COUNT({vz})","0")
-        cell(daily,r,13,p.change_den,f"SUMPRODUCT(--ISNUMBER({vx}),{inv_delta})")
-        cell(daily,r,14,p.bbg)
-        for j, row in enumerate(refs[h]):
-            if np.isfinite(row):
-                cell(daily,r,start_a+j,za[h,j],f"Raw!I{int(row)}")
-                cell(daily,r,start_b+j,xb[h,j],f"LEI!L{int(row)}")
-
-                cell(daily,r,start_dz+j,delta_z[h,j],f"Raw!U{int(row)}")
-                cell(daily,r,start_dx+j,delta_x[h,j],f"LEI!U{int(row)}")
-
     setup(checks, "05    /    First-print spot checks",
           "Seven random releases and two joint-release checks. Click an agency for the original bulletin. Compare actual release dates and first values in matching units, separately.",
           ["Indicator → Raw","Reference date","Bloomberg release","Official release","Date check","Bloomberg print","Official print","Value check","Unit","Source","LEI row","Review note"],
@@ -531,7 +414,7 @@ def excel(path, data):
     for i, text in enumerate([
         "Source fields    /    ACTUAL_RELEASE supplies the print. ECO_RELEASE_DT supplies the publication date. Matched means a second release-date query returned the same value.",
         "Joint    /    Several reference periods shared one release date. The release-date query checks the latest period only. The original BLS report confirms both payroll periods shown here.",
-        "Scope    /    These checks cover the listed events only. Payroll levels used as denominators may be revised. The daily composite retains only the latest valid score per series.",
+        "Scope    /    These checks cover the listed events only. Payroll levels used as denominators may be revised. Each series contributes once per release date.",
         "Sampling    /    Fixed seed 20261221. The random draws use the December 18, 2026 cache. The two targeted rows are outside the random sample."
     ],16):
         checks.merge_range(f"A{i}:L{i}",text,bar)
@@ -539,110 +422,18 @@ def excel(path, data):
     checks.write_url("A21","https://www.bls.gov/news.release/archives/empsit_06062025.htm",link,"BLS • Payroll revision")
     checks.write_url("D21","https://www.dol.gov/sites/dolgov/files/OPA/newsreleases/ui-claims/20250942.pdf",link,"DOL • Claims revision")
 
-    def charts(sheet, changes):
-        fields = ("az","ax","az3","ax3") if changes else ("avg","lei","three","lei3")
-        letters = "IJKL" if changes else "BCDE"
-        labels = ["Avg ΔZ","LEI-style Δ","3M ΔZ","3M LEI Δ"] if changes else ["Daily Z","Daily LEI-style","3M Z","3M LEI-style"]
-        heading = "US activity acceleration" if changes else "US economic activity"
-        sheet.set_paper(9)
-        sheet.set_portrait()
-        sheet.set_column("A:L",14)
-        sheet.center_horizontally()
-        sheet.merge_range("A1:L1",f"{heading}     /     36 indicators                                      {last:%d %b %Y}",title)
-        sheet.set_row(0,34)
-        sheet.merge_range("A2:L2","Positive values indicate improving momentum. Negative values indicate slowing momentum. Each change compares two valid scores for the same indicator." if changes else "Same release dates and active inputs. Average Z measures deviations from recent history. LEI-style retains average growth, so its zero has a different meaning.",bar)
-        for j,(lbl,field,letter) in enumerate(zip(labels,fields,letters)):
-            sheet.write(2,j*2,lbl,heads[1+j%2])
-            cell(sheet,3,j*2+1,d[field].iat[-1],f"Comparison!{letter}{end}",num,1+j%2)
-        for j, (lbl, a1,b1) in enumerate([("Daily corr.",*letters[:2]),("3M corr.",*letters[2:])]):
-            sheet.write(2,8+j*2,lbl,heads[0])
-            cell(sheet,3,9+j*2,d[fields[2*j]].corr(d[fields[2*j+1]]),
-                 f"CORREL(Comparison!{a1}6:{a1}{end},Comparison!{b1}6:{b1}{end})")
-        sheet.set_row(2,26)
-        titles = ("Daily acceleration", "Acceleration   /   Trailing three-month averages") if changes else ("Daily scores", "Trailing three-month averages")
-        names = ["Average ΔZ","LEI-style change"] if changes else ["Average Z","LEI-style"]
-        overlay = f"3M {names[0]} vs Bloomberg US Economic Surprise Index"
-        for j, (anchor,lbl) in enumerate(zip(["A4","A19","A34"],[*titles,overlay])):
-            if j == 2:
-                pairs = [(10 if changes else 3, d[fields[2]]), (14, d.bbg)]
-                legend = [f"3M {names[0]}", f"Bloomberg US Economic Surprise  /  {raw.BENCHMARK}"]
-            else:
-                pairs = [((8 if changes else 1)+i,d[fields[i]]) for i in (2*j,2*j+1)]
-                legend = names
-            chart = book.add_chart({"type":"line"})
-            first = d.index.get_loc(pairs[0][1].first_valid_index())
-            dates = (d.index[first:] - pd.Timestamp("1899-12-30")).days.tolist()
-            for (ix,values),name,color in zip(pairs,legend,[teal,"#4852A4" if j == 2 else orange]):
-                chart.add_series({"name":name,"categories":["Comparison",FIRST+first-1,0,end-1,0],
-                                  "categories_data":dates, "values":["Comparison",FIRST+first-1,ix,end-1,ix],
-                                  "values_data":[None if pd.isna(v) else v for v in values.iloc[first:]],"line":{"color":color,"width":1.3}})
-            if j == 2:
-                chart.show_blanks_as("span")
-            chart.set_title({"name":lbl,"name_font":{"size":13,"color":navy}})
-            chart.set_legend({"position":"bottom"})
-            chart.set_x_axis({"date_axis":True,"min":d.index[0].to_pydatetime(),"max":last.to_pydatetime(),
-                              "num_format":"yyyy","major_unit":2,"major_unit_type":"years","label_position":"low"})
-            limit = 0.75 if changes and j == 1 else 1.5
-            chart.set_y_axis({"min":-limit,"max":limit,"major_unit":limit/3,"num_format":"0.00" if limit < 1 else "0.0","label_position":"low",
-                              "major_gridlines":{"visible":True,"line":{"color":"#E3ECF0"}}})
-            chart.set_chartarea({"border":{"none":True}})
-            chart.set_size({"width":1160,"height":347})
-            chart.show_hidden_data()
-            sheet.insert_chart(anchor,chart,{"x_offset":12,"y_offset":4})
-        sheet.merge_range("A49:J49","Bloomberg PX_LAST is shown as published. Lines connect available quotes. Benchmark correlation uses only dates with both values.",bar)
-        sheet.write("K49","BBG corr.",heads[0])
-        cell(sheet,49,11,d[fields[2]].corr(d.bbg),
-             f"CORREL(Comparison!{letters[2]}6:{letters[2]}{end},Comparison!O6:O{end})")
-        if changes:
-            sheet.merge_range("A50:L50","Raw averages changes in signed Z. LEI-style weights changes in signed inputs by inverse SD. Both use only indicators with two valid scores.",bar)
-            sheet.merge_range("A51:L51","On a joint release the latest period uses the preceding one in the bulletin. The change is held until replaced. This is a separate diagnostic and never enters the original scores.",bar)
-            sheet.merge_range("A52:L52","Axes ±1.5, except the middle chart at ±0.75. All values are retained. See Comparison I–N for daily results, Raw and LEI T–V for changes, and Weights U–Y for contributions.",bar)
-        else:
-            sheet.merge_range("A50:L50","The charts show ±1.5 for readability. See Comparison or select Full scale in the HTML for all values. Correlations use every paired date.",bar)
-            sheet.merge_range("A51:L51",calibration_note(),bar)
-            sheet.set_row(50,30)
-            sheet.merge_range("A52:L52","The published US LEI monthly change is one of the 36 inputs. The orange line is our weighted score before trend adjustment or chaining.",bar)
-        for j, dest in enumerate([summary if changes else accel,daily,prints,lei,ws,checks]):
-            sheet.write_url(52,2*j,f"internal:{dest.name}!A1",link,dest.name)
-        sheet.write_url("K54",METHOD,link,"Official methodology")
-        sheet.print_area("A1:L54")
-    charts(summary, False)
-    charts(accel, True)
+    activity_index.write_report(book, model, items, benchmark)
     book.close()
-
-
-def dashboard(path, data):
-    items, frames, d, z, links, st, x, weights, dz, dx = data
-    # Only store events in the drill-down. The browser looks up the last release as of a date.
-    events = []
-    for k, info in items.iterrows():
-        f = frames[k].dropna(subset="signed").drop_duplicates("published", keep="last")
-        records = [[str(r.published.date()), str(r.reference.date()), r.signed, r.directional,
-                    None if pd.isna(r.dz) else r.dz, None if pd.isna(r.dx) else r.dx,
-                    None if pd.isna(r.prev_ref) else str(r.prev_ref.date())]
-                   for r in f.itertuples()]
-        events.append([info.indicator, info.ticker, st.at[k,"rule"], st.at[k,"inv"], records])
-    payload = dict(dates=d.index.strftime("%Y-%m-%d").tolist(), events=events)
-    for name in ("avg","lei","three","lei3","az","ax","az3","ax3","bbg"):
-        payload[name] = [None if pd.isna(a) else a for a in d[name]]
-    source = Path(__file__).with_name("lei_view.html.in").read_text(encoding="utf8")
-    source = source.replace("@@CALIBRATION@@", calibration_note())
-    source = source.replace("@@START@@", d.index[0].strftime("%d %b %Y"))
-    source = source.replace("@@THREE@@", d.three.first_valid_index().strftime("%d %b %Y"))
-    source = source.replace("@@FULL@@", d.index[d.live.eq(len(items))][0].strftime("%d %b %Y"))
-    page = source.replace("@@DATA@@", json.dumps(payload, allow_nan=False, separators=(",",":")))
-    path.write_text(page.replace("@@METHOD@@",METHOD).replace("@@PLOT@@",get_plotlyjs()),encoding="utf8")
 
 
 def main():
     data = calculate()
+    output = BASE.with_suffix(".xlsx")
     with TemporaryDirectory(dir=BASE.parent) as tmp:
-        files = [Path(tmp) / (BASE.name + ext) for ext in (" - Bloomberg.xlsx", ".html")]
-        excel(files[0], data)
-        dashboard(files[1], data)
-        for file in files:
-            print(file.replace(BASE.parent / file.name))
-    print(data[2][["avg","lei","three","lei3","az","ax","az3","ax3","pairs"]].tail(1).to_string())
+        file = Path(tmp) / output.name
+        excel(file, data)
+        print(activity_index.publish(file, output))
+    activity_index.report_latest(data[3])
 
 
 if __name__ == "__main__":
