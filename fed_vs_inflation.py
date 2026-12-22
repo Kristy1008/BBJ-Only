@@ -1,9 +1,7 @@
-"""Run with Bloomberg Desktop signed in. Requires blpapi, pandas and XlsxWriter."""
+"""Run with Bloomberg Desktop signed in. Use --check for an offline import check."""
+import sys
 from datetime import date
 from pathlib import Path
-
-import blpapi
-import pandas as pd
 
 FED = "BENLPFED Index"      # Bloomberg Economics Fed Speak
 SWAP = "USSWIT1 Curncy"    # USD zero-coupon inflation swap, 1 year
@@ -14,6 +12,9 @@ OUTPUT = Path(__file__).with_name("Fed Speak vs 1Y Inflation Swap - Full History
 
 
 def pull():
+    import blpapi
+    import pandas as pd
+
     session = blpapi.Session()
     rows = []
     try:
@@ -60,6 +61,8 @@ def pull():
 
 
 def save(df):
+    import pandas as pd
+
     with pd.ExcelWriter(OUTPUT, engine="xlsxwriter", date_format="yyyy-mm-dd") as writer:
         df.reset_index().to_excel(writer, sheet_name="Daily", index=False, freeze_panes=(1, 1))
         book, sheet = writer.book, writer.sheets["Daily"]
@@ -85,6 +88,16 @@ def save(df):
 
 
 if __name__ == "__main__":
+    # Print before loading any third-party modules, even if an import fails.
+    print("Fed Speak | Bloomberg Desktop API v2", flush=True)
+    print("Script:", Path(__file__).resolve(), flush=True)
+    print("Python:", sys.executable, flush=True)
+    if "--check" in sys.argv:
+        from importlib import import_module
+        for name in ("blpapi", "pandas", "xlsxwriter"):
+            print(name, import_module(name).__file__)
+        print("Offline import check passed. No Bloomberg session opened.")
+        sys.exit(0)
     prices = pull()
     save(prices)
     print(prices.tail(), OUTPUT, sep="\n")
