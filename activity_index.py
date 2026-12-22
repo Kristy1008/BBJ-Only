@@ -264,6 +264,18 @@ def write_report(book, model, items, benchmark):
     for event in events.itertuples():
         updates[event.published][event.key].append(event)
     positions = {k:MATRIX+i for i,k in enumerate(INDICATORS)}
+    # Raw is blocked by indicator in both reports. Keep lookups inside that block.
+    score_col = "I" if comparison else "M"
+    z_formulas = {}
+    for k, block in events.groupby("key"):
+        lo, hi = block.row.min(), block.row.max()
+        published = f"Raw!$C${lo}:$C${hi}"
+        scores = f"Raw!${score_col}${lo}:${score_col}${hi}"
+        # A numeric zero is a release. Missing scores must stay blank.
+        z_formulas[k] = (
+            f'=IF(COUNTIFS({published},$A{{r}},{scores},"<>")=0,"",'
+            f'SUMIF({published},$A{{r}},{scores})*{col(positions[k])}$5)'
+        )
     first_col, last_col = col(MATRIX), col(GROUP_LEVEL-1)
     sector_colors = ["#236284", "#317360", "#675182", "#8A572F", "#275986", "#256E71"]
     section = [head(c) for c in sector_colors]
@@ -411,13 +423,20 @@ def write_report(book, model, items, benchmark):
             sh.write_formula(r-1,1,f"=F{r-1}",classic,prior)
             row = f"{first_col}{r}:{last_col}{r}"
             extra = 0
-            for k, prints in todays.items():
+            for k in (INDICATORS if z else todays):
+                prints = todays.get(k)
                 c = positions[k]
+                if z:
+                    expr = z_formulas[k].format(r=r)
+                    if not prints:
+                        sh.write_formula(r-1,c,expr,None,"")
+                        continue
                 source = ("Raw!I" if comparison else "Raw!M") if z else "LEI!L"
                 refs = [f"{source}{ev.row}" for ev in prints]
                 joint = len(prints)>1
-                inputs = "SUM(" + ",".join(refs) + ")" if joint else refs[0]
-                expr = f"={inputs}*{col(c)}$5" + ("" if z else "/100")
+                if not z:
+                    inputs = "SUM(" + ",".join(refs) + ")" if joint else refs[0]
+                    expr = f"={inputs}*{col(c)}$5/100"
                 value = sum(ev.signed * result["factor"].iat[ev.Index] if z else
                             result["overall_rates"].iat[ev.Index] for ev in prints)
                 sh.write_formula(r-1,c,expr,values_fmt,value)
@@ -430,13 +449,20 @@ def write_report(book, model, items, benchmark):
                     lines.append("Sum all periods, then apply the row 5 factor." if z else
                                  "Sum all periods, then apply the row 5 weight / 100.")
                     sh.write_comment(r-1,c,"\n".join(lines),{"width":320,"height":45+19*len(lines)})
-            if todays:
+            if z:
+                count = f"COUNT({row})" + (f"+{extra}" if extra else "")
+                sh.write_formula(r-1,2,f'=IF({count}=0,"",{count})',counts,
+                                 len(todays)+extra if todays else "")
+                sh.write_formula(r-1,3,f'=IF(C{r}="","",SUM({row}))',pts,
+                                 daily[i]*len(items) if todays else "")
+                sh.write_formula(r-1,4,f'=IF(C{r}="","",D{r}/$B$4)',pts,daily[i] if todays else "")
+                expr = f"=SUM(B{r},E{r})"
+            elif todays:
                 count = f"=COUNT({row})" + (f"+{extra}" if extra else "")
                 sh.write_formula(r-1,2,count,counts,len(todays)+extra)
-                sh.write_formula(r-1,3,f"=SUM({row})",pts if z else pct,daily[i]*len(items) if z else daily[i])
-                sh.write_formula(r-1,4,f"=D{r}/$B$4" if z else f"=B{r}*D{r}",pts,
-                                 daily[i] if z else prior*daily[i])
-                expr = f"=B{r}+E{r}" if z else f"=B{r}*(1+D{r})"
+                sh.write_formula(r-1,3,f"=SUM({row})",pct,daily[i])
+                sh.write_formula(r-1,4,f"=B{r}*D{r}",pts,prior*daily[i])
+                expr = f"=B{r}*(1+D{r})"
             else:
                 expr = f"=B{r}"
             sh.write_formula(r-1,5,expr,total if todays else classic,levels[i,0])
@@ -444,12 +470,16 @@ def write_report(book, model, items, benchmark):
             for j,g in enumerate(GROUPS):
                 a, b = col(GROUP_LEVEL+j),col(GROUP_MOVE+j)
                 expr = f"={a}{r-1}"
-                if g in active:
-                    lo,hi = limits[j]
-                    denom = 4 if z else 5
-                    sh.write_formula(r-1,GROUP_MOVE+j,f"=SUM({lo}{r}:{hi}{r})/{a}${denom}",
-                                     movement,moves[i,j])
-                    expr += f"+{b}{r}" if z else f"*(1+{b}{r})"
+                lo,hi = limits[j]
+                block = f"{lo}{r}:{hi}{r}"
+                if z:
+                    sh.write_formula(r-1,GROUP_MOVE+j,
+                                     f'=IF(COUNT({block})=0,"",SUM({block})/{a}$4)',
+                                     movement,moves[i,j] if g in active else "")
+                    expr = f"=SUM({a}{r-1},{b}{r})"
+                elif g in active:
+                    sh.write_formula(r-1,GROUP_MOVE+j,f"=SUM({block})/{a}$5",movement,moves[i,j])
+                    expr += f"*(1+{b}{r})"
                 sh.write_formula(r-1,GROUP_LEVEL+j,expr,num if g in active else classic,levels[i,j+1])
             if z:
                 first, last = col(GROUP_LEVEL), col(GROUP_MOVE-1)
