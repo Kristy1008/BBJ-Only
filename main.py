@@ -170,7 +170,7 @@ def write_excel(path, raw):
     model = activity_index.build(items, frames, dates)
     book = xlsxwriter.Workbook(str(path), {"tmpdir": str(path.parent), "strings_to_urls": False})
     summary, days, changes, acceleration, log, quality, prints = [
-        book.add_worksheet(n) for n in ("Summary", "Z Calculation", "Changes", "Acceleration", "Release Log", "Data Quality", "Raw")]
+        book.add_worksheet(n) for n in ("Summary", "Z Calculation", activity_index.CHANGE_TAB, "Acceleration", "Release Log", "Data Quality", "Raw")]
     book.set_properties({"title": "US economic activity", "author": "Economic Research"})
 
     def fmt(**kw):

@@ -121,7 +121,7 @@ def excel(path, data):
     items, frames, st, model, benchmark = data
     book = xlsxwriter.Workbook(path, {"strings_to_urls": False})
     summary, daily, lei_index, changes, acceleration, log, prints, lei, ws, checks = [
-        book.add_worksheet(n) for n in ("Summary", "Z Calculation", "LEI Calculation", "Changes", "Acceleration", "Release Log",
+        book.add_worksheet(n) for n in ("Summary", "Z Calculation", "LEI Calculation", activity_index.CHANGE_TAB, "Acceleration", "Release Log",
                                          "Raw", "LEI", "Weights", "Spot Checks")]
     navy, teal, orange = "#15354B", "#007875", "#BA531B"
     num, pct, date = "0.0000;[Red](0.0000);0.0000", "0.00%", "yyyy-mm-dd"
@@ -170,7 +170,7 @@ def excel(path, data):
         sh.merge_range("A2:H2", note, bar)
         sh.set_row(1, 35)
         for j, dest in enumerate(book.worksheets()):
-            sh.write_url(2, j, f"internal:'{dest.name}'!A1", link, {"Z Calculation":"Z Calc", "LEI Calculation":"LEI Calc", "Acceleration":"Accel.", "Release Log":"Log", "Spot Checks":"Checks"}.get(dest.name, dest.name))
+            sh.write_url(2, j, f"internal:'{dest.name}'!A1", link, {"Z Calculation":"Z Calc", "LEI Calculation":"LEI Calc", activity_index.CHANGE_TAB:"3M Change", "Acceleration":"Accel.", "Release Log":"Log", "Spot Checks":"Checks"}.get(dest.name, dest.name))
         sh.freeze_panes(FIRST-1, 1)
         sh.repeat_rows(0, FIRST-2)
         sh.set_row(FIRST-2, 50)

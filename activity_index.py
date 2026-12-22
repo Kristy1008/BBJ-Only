@@ -132,6 +132,7 @@ COLS = {label: GROUP_MOVE + len(GROUPS) + i*len(LEVEL_COLS)
         for i, label in enumerate([*OFFSETS, "Momentum"])}
 QUOTE = COLS["Momentum"] + len(LEVEL_COLS)
 TABS = {"z":"Z Calculation", "lei":"LEI Calculation"}
+CHANGE_TAB = "Three Months Change"
 NAMES = {"z":"Z index", "lei":"LEI-style index"}
 
 
@@ -535,7 +536,7 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
         "Momentum":"Current 3M change less the 3M change three months earlier. Z is in index points." +
                    (" LEI-style is in percentage points on the right axis." if comparison else ""),
     }
-    for page, field in [("Summary","Level"), ("Changes","3M"), ("Acceleration","Momentum")]:
+    for page, field in [("Summary","Level"), (CHANGE_TAB,"3M"), ("Acceleration","Momentum")]:
         sh = book.get_worksheet_by_name(page)
         level = field=="Level"
         columns = LEVEL_COLS if level else list(range(COLS[field], COLS[field]+7))
@@ -549,10 +550,11 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
         sh.fit_to_pages(1,1)
         sh.write("A3","As of",header)
         sh.merge_range("B3:C3",dates[-1].strftime("%d %b %Y"),header)
-        links = [n for n in ["Summary","Changes","Acceleration"] if n!=page]
+        links = [n for n in ["Summary",CHANGE_TAB,"Acceleration"] if n!=page]
         links = [TABS[k] for k in methods] + links + (["Release Log","Raw","LEI","Weights"] if comparison else ["Release Log","Raw","Data Quality"])
         for j,name in enumerate(links,3):
-            sh.write_url(2,j,f"internal:'{name}'!A1",string=name.replace("Calculation","Calc"))
+            link_text = "3M Change" if name == CHANGE_TAB else name.replace("Calculation","Calc")
+            sh.write_url(2,j,f"internal:'{name}'!A1",string=link_text)
         sh.set_row(3,55)
         for j,h in enumerate(["Method","Overall"]+SHORT):
             sh.write(3,j,h,header)
