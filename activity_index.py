@@ -523,12 +523,13 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
                           "num_format":'0.000" pp";[Red](0.000)" pp";0.000" pp"'})
     zpoints = book.add_format({"font_name":"Calibri","font_color":"#173650","font_size":10,
                                "num_format":'0.000" pts";[Red](0.000)" pts";0.000" pts"'})
-    headings = {"Level":"Z index    •    Base 100", "3M":"Three-month change",
+    level_title = "Z index and LEI-style index" if comparison else "Z index"
+    headings = {"Level":level_title+"    •    Base 100", "3M":"Three-month change",
                 "Momentum":"Momentum    /    Change in 3M movement"}
     explanation = ("LEI-style keeps average growth, including inflation, so its level is not comparable "
                    "with the Z index.")
     captions = {
-        "Level": explanation if comparison else
+        "Level": "Z uses the left axis. LEI-style uses the right axis. " + explanation if comparison else
                  "Z adds points to 100. The six group levels weighted by their indicator counts reconcile to the overall Z index.",
         "3M":"Z shows the point change from three calendar months earlier." +
              (" LEI-style shows percentage change on the right axis." if comparison else "") +
@@ -539,7 +540,6 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
     for page, field in [("Summary","Level"), ("Changes","3M"), ("Acceleration","Momentum")]:
         sh = book.get_worksheet_by_name(page)
         level = field=="Level"
-        shown = ["z"] if level else methods
         columns = LEVEL_COLS if level else list(range(COLS[field], COLS[field]+7))
         setup(sh, "US economic activity    /    " + headings[field], captions[field], "L")
         sh.set_column("A:L",13)
@@ -558,7 +558,7 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
         sh.set_row(3,55)
         for j,h in enumerate(["Method","Overall"]+SHORT):
             sh.write(3,j,h,header)
-        for m,key in enumerate(shown):
+        for m,key in enumerate(methods):
             sh.write(4+m,0,"Z index" if key=="z" else "LEI-style",green if m==0 else amber)
             series = model[key]["levels"] if level else model[key]["changes"][field]
             mask = num if level else zpoints if key=="z" else small if field=="3M" else pp
@@ -566,9 +566,6 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
                 if pd.notna(v):
                     sh.write_formula(4+m,j+1,f"='{TABS[key]}'!{col(columns[j])}{end}",mask,
                                      v*100 if field=="Momentum" and key=="lei" else v)
-        if level and comparison:
-            sh.merge_range("A6:H6","",info)
-            sh.write_url("A6","internal:Changes!A1",string="Compare the 3M changes of Z and LEI-style →")
         sh.merge_range(3,8,5,11,
                        "Review one day on Z Calculation. Sum the colored cells, then divide by 36. Weekly claims count ¼. Each Z is capped at ±3 before weighting.",info)
         note = ("LEI-style limits each input to its calibration mean ±3 SD before weighting. The fit excludes Mar 2020 – Dec 2021. All release dates remain in the index." if comparison else
@@ -580,7 +577,7 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
             size = scope==0 or overlay
             chart = book.add_chart({"type":"line"})
             first = 8 if level else 8+dates.get_loc(model["z"]["changes"][field].first_valid_index())
-            for key in (["z","bbg"] if overlay else shown):
+            for key in (["z","bbg"] if overlay else methods):
                 bbg = key=="bbg"
                 tab = TABS["z"] if bbg else TABS[key]
                 fieldcol = QUOTE+1 if bbg else columns[0 if overlay else scope]
@@ -588,7 +585,9 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
                 if overlay:
                     initial = max(initial,8+dates.get_loc(benchmark.first_valid_index()))
                 legend = "ECSURPUS (right)" if bbg else NAMES[key]
-                if not level and not bbg:
+                if level and comparison:
+                    legend += " (left)" if key=="z" else " (right)"
+                elif not level and not bbg:
                     legend = "Z (points)" if key=="z" else ("LEI-style (%, right)" if field=="3M" else "LEI-style (pp, right)")
                 chart.add_series({"name":legend,
                                   "categories":[tab,initial,0,end-1,0],
@@ -604,7 +603,17 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
                        "num_font":{"size":9},"major_gridlines":{"visible":True,"line":{"color":"#E3EBF0"}}}
             if overlay:
                 chart.set_y2_axis({"num_format":"0.0","major_gridlines":{"visible":False}})
-            elif len(shown)>1:
+            elif level and comparison:
+                # Fit each axis to the full history, including the opening level.
+                secondary = {"label_position":"high","major_gridlines":{"visible":False}}
+                for axis,method in [(primary,"z"),(secondary,"lei")]:
+                    history = model[method]["levels"].iloc[:,scope]
+                    low, high = min(BASE,history.min()), max(BASE,history.max())
+                    padding = max((high-low)*0.06, 1.)
+                    axis.update(min=np.floor(low-padding),max=np.ceil(high+padding),
+                                num_format="0",num_font={"size":9,"color":colors[method]})
+                chart.set_y2_axis(secondary)
+            elif comparison:
                 # Use separate units and align zero. Allow for asymmetric historical ranges.
                 secondary = {"num_format":"0.0%" if field=="3M" else '0.0" pp"',
                              "num_font":{"size":9},"major_gridlines":{"visible":False}}
@@ -617,7 +626,7 @@ def write_charts(book, model, benchmark, setup, header, green, amber, num, small
                     axis.update(min=-limit,max=limit,major_unit=limit/3)
                 chart.set_y2_axis(secondary)
             chart.set_y_axis(primary)
-            chart.set_legend({"position":"bottom","font":{"size":9}} if len(shown)>1 or overlay else {"none":True})
+            chart.set_legend({"position":"bottom","font":{"size":9}} if comparison or overlay else {"none":True})
             chart.set_chartarea({"border":{"none":True}})
             chart.set_size({"width":1128 if size else 560,"height":330 if size else 280})
             row = 7 if scope==0 else 58 if overlay else 22+12*((scope-1)//2)
