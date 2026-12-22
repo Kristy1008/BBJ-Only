@@ -206,13 +206,15 @@ def excel(path, data):
         sh.set_row(3,20)
         sh.write_url("A4",f"internal:{dest.name}!A6",link,f"Open {dest.name} calculations")
         sh.merge_range("B4:H4","Use Release Log for contributions by date. Keep the original row order.",bar)
-        sh.autofilter(4,0,sum(map(len,frames.values()))+FIRST-2,18 if sh == prints else 24)
+        sh.autofilter(4,0,sum(map(len,frames.values()))+FIRST-2,18 if sh == prints else 25)
         sh.print_area(f"A1:{'L' if sh == prints else 'N'}{sum(map(len,frames.values()))+FIRST-1}")
         sh.set_paper(8)
     for j, label in enumerate(["Fit input mean","Lower bound","Upper bound","Fit input incl. COVID",
-                               "Survey print incl. COVID","Capped input before sign"],19):
+                               "Survey print incl. COVID","Capped input before sign","Index release date"],19):
         lei.write(4,j,label,heads[0])
         lei.set_column(j,j,18)
+    lei.write_comment("Z5","Actual release date for each period in the shared index sample. Warm-up and excluded rows stay blank.")
+    eligible_rows = set(model["events"].row)
     for pos, (k, info) in enumerate(items.iterrows()):
         f, stat, i = frames[k], st.loc[k], FIRST + pos
         a, b = int(f.row.iloc[0]), int(f.row.iloc[-1])
@@ -290,6 +292,9 @@ def excel(path, data):
             cell(lei,r,21,stat.upper,f"Weights!W{i}")
             cell(lei,r,24,row.bounded,f"MAX(U{r},MIN(V{r},J{r}))",num,2)
             cell(lei,r,11,row.directional,f"Y{r}*K{r}",num,2)
+            if r in eligible_rows:
+                serial = (row.published - pd.Timestamp("1899-12-30")).days
+                cell(lei,r,25,serial,f'IF(ISNUMBER(L{r}),C{r},"")',date)
             cell(lei,r,12,stat.sigma,f"Weights!D{i}")
             cell(lei,r,13,stat.inv,f"1/M{r}")
             if row.fit:
