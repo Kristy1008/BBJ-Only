@@ -1,8 +1,8 @@
 # BBJ Only
 
-Build **US Activity - Z Index - Review.xlsx** from the 36 US indicators in the reviewed Bloomberg ECSU basket. The workbook measures each release against its own history. It uses no consensus estimates.
+Build daily Z and LEI-style indices from 36 US indicators in the Bloomberg ECSU basket. Each index uses reported releases without consensus estimates.
 
-## Reproduce the December 18, 2026 workbook
+## Download data and build the reports
 
 Use Windows with Bloomberg Desktop signed in and access to the historical economic releases. The reference environment used Python 3.12.10 and Bloomberg's `blpapi` 3.26.11.1. Install the Bloomberg Python SDK through your firm's approved distribution if your interpreter does not already have it.
 
@@ -12,21 +12,18 @@ cd BBJ-Only
 python -m pip install -r requirements.txt
 python -c "import blpapi; print(blpapi.version())"
 python pull_data.py
-python main.py
 python compare_lei.py
 ```
 
-Use the same Python interpreter for all three scripts. Close the output workbooks before rebuilding them. After setup, you can run the files in order from your IDE.
+For the comparison report, run **pull_data.py** followed by **compare_lei.py**. Run **main.py** only if you also want the standalone Z report. Close the output workbooks before rebuilding them.
 
 1. **pull_data.py** requests the first releases and checks their dates against a second Bloomberg query. It also requests three monthly BLS employment levels for payroll scaling and checks same-day prior values for building permits. It saves the releases in `data/releases.parquet` and the Bloomberg ECO US Surprise Index (`ECSURPUS Index`, `PX_LAST`) in `data/ecsurpus.parquet`.
 2. **main.py** uses that cache and writes a single Excel workbook in the project folder. You can rerun this step offline.
 3. **compare_lei.py** reads the same cache offline and writes **US Activity - Z vs LEI Index - Review.xlsx**. If you already have both current cache files, you can rerun this script alone.
 
-The cutoff defaults to **2026-12-18**. The reference run checks separate fingerprints for the accepted release history, prior employment levels and same-day permit denominators. A mismatch stops the reference run before it replaces your files. Bloomberg may change historical data or return different coverage under different entitlements. The repository contains no Bloomberg observations or generated workbooks.
+The default `END_DATE = "auto"` in `pull_data.py` downloads through the previous weekday. To choose another cutoff, set `END_DATE` to a date such as `"2026-12-18"` before downloading. Both report scripts use the dates in the saved cache. Historical values can change when Bloomberg revises a series.
 
-For a later run, change `END_DATE` in `pull_data.py` to `"auto"` and run the three scripts. This selects the previous weekday. Restore `SNAPSHOT_END` and rerun the scripts to return to the reference configuration. Keep the default settings and `series.csv` unchanged for reproduction.
-
-If the release cache already includes the same-day permit denominators, refresh only the benchmark for that cutoff with `python pull_data.py --benchmark-only`, then run `python main.py`. For a new or older cache, run the full pull.
+To refresh only the benchmark through the saved release cutoff, run `python pull_data.py --benchmark-only`, then rebuild the desired report.
 
 ## Daily activity indices
 
@@ -42,7 +39,7 @@ Both reports start at 100 just before January 1, 2006. Add new contributions on 
 - **LEI Calculation** has fill-down formulas in B–BB from row 9. G–AP check each indicator's eligible dates in LEI column Z, sum the signed bounded inputs in LEI column L for the day, then multiply by the row 5 weight and divide by 100. The weight includes the weekly factor. A missing release displays a blank and a reported zero stays visible. C counts all eligible periods, D sums returns and E shows the point move. F compounds the previous level by one plus D. A quiet day leaves the previous level intact in both methods.
 - Further right, AQ–AV show group levels and AW–BB show group contributions. BC–BW give 3M, 1M and 1W changes in points for Z and percentages for LEI-style. BX–CD retain the daily percent changes. CE–CK show momentum. CL–CM on Z Calculation hold benchmark quotes and display values. CN reconciles the six weighted levels to the total.
 - **Release Log** is a sortable Excel table of values, with one row per eligible reference period. It is independent of the calculation formulas. Index levels after each release follow the original order of release date, ticker and reference date. This is an accounting sequence without intraday timestamps. The last row for each date gives its closing index. LEI-style uses the previous close times one plus the cumulative return so far that day. It compounds only once per date.
-- **Data Quality** in the Z workbook covers first-print history, dates, transformation choices and gaps. **Weights** in the comparison workbook reports untrimmed calibration SDs, weights and limits. **Spot Checks** compares selected releases to agency bulletins.
+- **Data Quality** in the Z workbook covers first-print history, dates, transformation choices and gaps. **Weights** in the comparison workbook reports untrimmed calibration SDs, weights and limits.
 
 Close the workbooks before rerunning. If Excel blocks replacement, the scripts print a separate filename in the same directory.
 

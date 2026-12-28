@@ -91,38 +91,12 @@ def calculate():
     return items, frames, st, model, raw.load_benchmark(dates)
 
 
-# Independent agency releases in the same units as the Bloomberg input.
-# One random row per selected series, followed by a targeted joint bulletin.
-# Sorted by reference, NumPy default_rng(20261221), pandas sample(1) sequentially.
-CHECKS = [
-    ("payroll_change","2025-04-30","2025-05-02",177,"BLS",
-     "https://www.bls.gov/news.release/archives/empsit_05022025.htm", "April was revised to +147 thousand on June 6. The cache retains +177."),
-    ("UNRATE","2025-03-31","2025-04-04",4.2,"BLS",
-     "https://www.bls.gov/news.release/archives/empsit_04042025.htm", "Civilian unemployment rate, seasonally adjusted."),
-    ("PersIncome","2024-03-31","2024-04-26",0.5,"BEA",
-     "https://www.bea.gov/news/2024/personal-income-and-outlays-march-2024", "Personal income, monthly growth."),
-    ("NominalPCE","2023-05-31","2023-06-30",0.1,"BEA",
-     "https://www.bea.gov/news/2023/personal-income-and-outlays-may-2023", "Current-dollar spending growth, not the PCE price index."),
-    ("ICSA","2025-05-23","2025-05-29",240,"DOL",
-     "https://www.dol.gov/sites/dolgov/files/OPA/newsreleases/ui-claims/20250914.pdf",
-     "Bloomberg labels Friday. DOL week ended Saturday, May 24. Revised to 239 thousand on June 5."),
-    ("ip_mom","2025-01-31","2025-02-14",0.5,"Fed G.17",
-     "https://www.federalreserve.gov/releases/g17/20250214/", "Total industrial production, monthly growth."),
-    ("PERMIT","2025-04-30","2025-05-16",1412,"Census / HUD",
-     "https://www.census.gov/construction/nrc/pdf/newresconst_202504.pdf", "Preliminary authorizations, seasonally adjusted annual rate."),
-    ("payroll_change","2025-10-31","2025-12-16",-105,"BLS",
-     "https://www.bls.gov/news.release/archives/empsit_12162025.htm", "Joint release, total nonfarm row. October and November both contribute on December 16."),
-    ("payroll_change","2025-11-30","2025-12-16",64,"BLS",
-     "https://www.bls.gov/news.release/archives/empsit_12162025.htm", "Both October and November enter the December 16 index"),
-]
-
-
 def excel(path, data):
     items, frames, st, model, benchmark = data
     book = xlsxwriter.Workbook(path, {"strings_to_urls": False})
-    summary, daily, lei_index, changes, acceleration, log, prints, lei, ws, checks = [
+    summary, daily, lei_index, changes, acceleration, log, prints, lei, ws = [
         book.add_worksheet(n) for n in ("Summary", "Z Calculation", "LEI Calculation", activity_index.CHANGE_TAB, "Acceleration", "Release Log",
-                                         "Raw", "LEI", "Weights", "Spot Checks")]
+                                         "Raw", "LEI", "Weights")]
     navy, teal, orange = "#15354B", "#007875", "#BA531B"
     num, pct, date = "0.0000;[Red](0.0000);0.0000", "0.00%", "yyyy-mm-dd"
 
@@ -170,7 +144,7 @@ def excel(path, data):
         sh.merge_range("A2:H2", note, bar)
         sh.set_row(1, 35)
         for j, dest in enumerate(book.worksheets()):
-            sh.write_url(2, j, f"internal:'{dest.name}'!A1", link, {"Z Calculation":"Z Calc", "LEI Calculation":"LEI Calc", activity_index.CHANGE_TAB:"3M Change", "Acceleration":"Accel.", "Release Log":"Log", "Spot Checks":"Checks"}.get(dest.name, dest.name))
+            sh.write_url(2, j, f"internal:'{dest.name}'!A1", link, {"Z Calculation":"Z Calc", "LEI Calculation":"LEI Calc", activity_index.CHANGE_TAB:"3M Change", "Acceleration":"Accel.", "Release Log":"Log"}.get(dest.name, dest.name))
         sh.freeze_panes(FIRST-1, 1)
         sh.repeat_rows(0, FIRST-2)
         sh.set_row(FIRST-2, 50)
@@ -379,53 +353,6 @@ def excel(path, data):
     ws.set_print_scale(73)
     ws.set_h_pagebreaks([50])
     ws.print_area("A1:J98")
-    setup(checks, "05    /    First-print spot checks",
-          "Seven random releases and two joint-release checks. Click an agency for the original bulletin. Compare actual release dates and first values in matching units, separately.",
-          ["Indicator → Raw","Reference date","Bloomberg release","Official release","Date check","Bloomberg print","Official print","Value check","Unit","Source","LEI row","Review note"],
-          [36,16,16,16,14,15,14,14,18,17,13,45],{2:1,3:1,5:2,6:2})
-    checks.merge_range("A4:L4","Rows 6–12 sample one record per selected series from January 2023 through September 2025 by release date. Permits use preliminary prints. Rows 13–14 test a joint release.",bar)
-    checks.set_row(3,29)
-    checks.set_paper(8)
-    checks.fit_to_pages(1,1)
-    checks.print_area("A1:L21")
-    verdict = fmt(bold=True,font_color=teal,align="center",bg_color="#E2F4F0")
-    alert = fmt(bold=True,font_color="#982620",bg_color="#FDE7E5")
-    for i,(key,ref,day,number,agency,url,comment) in enumerate(CHECKS,FIRST):
-        checks.set_row(i-1,46)
-        f = frames[key]
-        hits = f[f.reference.eq(pd.Timestamp(ref))]
-        if len(hits) != 1:
-            checks.write(i-1,0,items.at[key,"indicator"],bar)
-            checks.write(i-1,4,"Missing",alert)
-            checks.write(i-1,7,"Missing",alert)
-            continue
-        rec = hits.iloc[0]
-        target = int(rec.row)
-        checks.write_url(i-1,0,f"internal:Raw!A{target}",link,items.at[key,"indicator"])
-        cell(checks,i,1,rec.reference,mask=date)
-        serial = (rec.published-pd.Timestamp("1899-12-30")).days
-        cell(checks,i,2,serial,f"Raw!C{target}",date)
-        cell(checks,i,3,pd.Timestamp(day),mask=date)
-        cell(checks,i,5,rec.value,f"Raw!D{target}")
-        cell(checks,i,6,number)
-        for j, condition, ok in [(4,f"C{i}=D{i}",rec.published==pd.Timestamp(day)),
-                                 (7,f"ABS(F{i}-G{i})<0.00000001",abs(rec.value-number)<1e-8)]:
-            checks.write_formula(i-1,j,f'=IF({condition},"Match","Review")',verdict,"Match" if ok else "Review")
-        cell(checks,i,8,items.at[key,"unit"],mask=None)
-        checks.write_url(i-1,9,url,link,agency)
-        checks.write_url(i-1,10,f"internal:LEI!A{target}",link,str(target))
-        cell(checks,i,11,comment,mask=None)
-    checks.conditional_format("E6:H14",{"type":"text","criteria":"containing","value":"Review","format":alert})
-    for i, text in enumerate([
-        "Source fields    /    ACTUAL_RELEASE supplies the print. ECO_RELEASE_DT supplies the publication date. Matched means a second release-date query returned the same value.",
-        "Joint    /    Several reference periods shared one release date. The release-date query checks the latest period only. The original BLS report confirms both payroll periods shown here.",
-        "Scope    /    These checks cover the listed events only. Payroll levels used as denominators may be revised. Each series contributes once per release date.",
-        "Sampling    /    Fixed seed 20261221. The random draws use the December 18, 2026 cache. The two targeted rows are outside the random sample."
-    ],16):
-        checks.merge_range(f"A{i}:L{i}",text,bar)
-        checks.set_row(i-1,25)
-    checks.write_url("A21","https://www.bls.gov/news.release/archives/empsit_06062025.htm",link,"BLS • Payroll revision")
-    checks.write_url("D21","https://www.dol.gov/sites/dolgov/files/OPA/newsreleases/ui-claims/20250942.pdf",link,"DOL • Claims revision")
 
     activity_index.write_report(book, model, items, benchmark)
     book.close()

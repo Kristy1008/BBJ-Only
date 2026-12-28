@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import xlsxwriter
 
-from pull_data import ACCEPT, BENCHMARK, BENCHMARK_CACHE, CACHE, ROOT, check_snapshot, universe
+from pull_data import ACCEPT, BENCHMARK, BENCHMARK_CACHE, CACHE, ROOT, universe, validate_inputs
 
 # Change these settings here and rerun main.py. No new pull is needed.
 START = "2006-01-01"
@@ -103,7 +103,7 @@ def calculate():
     if not CACHE.exists():
         raise FileNotFoundError("Run pull_data.py first with Bloomberg Desktop signed in.")
     raw = pd.read_parquet(CACHE)
-    check_snapshot(raw)
+    validate_inputs(raw)
     end = pd.Timestamp(raw.attrs["end"])
     if raw.attrs.get("field") != "ACTUAL_RELEASE" or not set(raw.id) == set(items.index):
         raise ValueError("Wrong cache. Run pull_data.py again.")
@@ -111,7 +111,7 @@ def calculate():
     for field in ("published", "reference", "level_reference"):
         f[field] = pd.to_datetime(f[field])
     if f.published.isna().any() or f.published.max() > end:
-        raise ValueError("Release date outside the snapshot.")
+        raise ValueError("Missing release date or release after the cache cutoff.")
     frames = {}
     row = FIRST
     for k, info in items.iterrows():

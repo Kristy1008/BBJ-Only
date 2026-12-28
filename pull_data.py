@@ -3,7 +3,6 @@ import argparse
 from collections import defaultdict
 from datetime import date, timedelta, datetime
 from pathlib import Path
-import hashlib
 import math
 import time
 
@@ -14,10 +13,8 @@ CACHE = ROOT / "data" / "releases.parquet"
 BENCHMARK = "ECSURPUS Index"
 BENCHMARK_CACHE = CACHE.with_name("ecsurpus.parquet")
 FETCH_START = "1996-01-01"
-SNAPSHOT_END = "2026-12-18"
-END_DATE = SNAPSHOT_END  # Change to "auto" for the previous weekday.
+END_DATE = "auto"  # Previous weekday, or specify a cutoff as "YYYY-MM-DD".
 ACCEPT = ("Matched", "Joint")
-SNAPSHOT_HASH = "5be3a0dfc59dfca71ad1892d5380dd8b8aa3657acd36968c6f5e83a6cf7b3c64"
 
 
 # Levels are revised BLS payrolls in thousands. Private BLS employment scales ADP.
@@ -25,7 +22,6 @@ EMPLOYMENT = {"payroll_change": "NFP T Index", "ADP": "NFP P Index",
               "USMMMNCH": "USMMMANU Index"}
 PRINT_COLUMNS = ["id", "reference", "published", "value", "stage", "status", "ticker"]
 LEVEL_COLUMNS = ["level_ticker", "level_reference", "prior_jobs"]
-LEVEL_HASH = "a1d911bca1a1c77f8760391e2c286a2c358b0c9e5add240b1e0b8d6c6de70091"
 
 
 def add_payroll_levels(frame, history):
@@ -65,13 +61,9 @@ def validate_levels(frame):
             or not previous.eq(periods - 1).all() or not rows.prior_jobs.gt(0).all()
             or not rows.prior_jobs.map(math.isfinite).all()):
         raise ValueError("Review payroll ticker, reference month or prior level. Run pull_data.py.")
-    data = rows.sort_values(["id", "reference"])[["id", "reference", *LEVEL_COLUMNS]]
-    text = data.to_csv(index=False, lineterminator="\n", float_format="%.17g")
-    return hashlib.sha256(text.encode("utf8")).hexdigest()
 
 
 PRIOR_COLUMNS = ["bulletin_reference", "bulletin_published", "bulletin_prior"]
-PRIOR_HASH = "5efeff8bd2ae214eda0ebf85c61a21d945f5932d3fcba5732fd1cd78f168742f"
 
 
 def add_bulletin_priors(frame, pool):
@@ -94,7 +86,7 @@ def add_bulletin_priors(frame, pool):
 def validate_priors(frame):
     if not set(PRIOR_COLUMNS).issubset(frame):
         raise ValueError("Refresh the release cache with pull_data.py for same-day permit comparisons.")
-    rows = frame.loc[frame[PRIOR_COLUMNS].notna().any(axis=1)].sort_values("reference")
+    rows = frame.loc[frame[PRIOR_COLUMNS].notna().any(axis=1)]
     months = pd.to_datetime(rows.reference).dt.to_period("M")
     prev = pd.to_datetime(rows.bulletin_reference).dt.to_period("M")
     accepted = frame.loc[frame.id.eq("PERMIT") & frame.status.isin(ACCEPT)]
@@ -105,35 +97,12 @@ def validate_priors(frame):
             or prev.isin(pd.to_datetime(accepted.reference).dt.to_period("M")).any()
             or not rows.bulletin_prior.gt(0).all() or not rows.bulletin_prior.map(math.isfinite).all()):
         raise ValueError("Invalid prior-month permit data. Check reference periods and publication dates.")
-    data = rows[["id", "reference", *PRIOR_COLUMNS]]
-    text = data.to_csv(index=False, lineterminator="\n", float_format="%.17g")
-    return hashlib.sha256(text.encode("utf8")).hexdigest()
 
 
-def check_snapshot(frame):
-    """Check every accepted input against the reviewed run, without storing data in Git."""
-    level_hash = validate_levels(frame)
-    prior_hash = validate_priors(frame)
-    end = frame.attrs["end"]
-    if END_DATE != "auto" and end != END_DATE:
-        raise ValueError("Cache cutoff differs from END_DATE. Run pull_data.py again.")
-    if end != SNAPSHOT_END:
-        print(f"Custom cutoff {end}. Snapshot comparison skipped.")
-        return
-    accepted = frame.loc[frame.status.isin(ACCEPT)].sort_values(["id", "reference"])
-    text = accepted[PRINT_COLUMNS].to_csv(index=False, lineterminator="\n", float_format="%.17g")
-    if hashlib.sha256(text.encode("utf-8")).hexdigest() != SNAPSHOT_HASH:
-        raise ValueError(
-            "The Bloomberg records differ from the reviewed snapshot. Check release dates, "
-            "vintages and entitlements. No output was overwritten. To run fresh data, "
-            "set END_DATE to 'auto' and rerun both scripts after the snapshot date."
-        )
-    if prior_hash != PRIOR_HASH:
-        raise ValueError("Same-day permit denominators differ from the reviewed snapshot.")
-    if level_hash != LEVEL_HASH:
-        raise ValueError("Revised payroll levels differ from the reference snapshot. "
-                         "Use the original cache to reproduce it or choose a later END_DATE.")
-    print(f"PASS {len(accepted):,} first prints and all payroll and permit denominators match {end}.")
+def validate_inputs(frame):
+    """Validate the employment and permit denominators used in the calculations."""
+    validate_levels(frame)
+    validate_priors(frame)
 
 
 def universe():
@@ -326,7 +295,7 @@ def pull(*, benchmark_only=False):
         if not CACHE.exists():
             raise FileNotFoundError("Run pull_data.py without options to create the release cache first.")
         releases = pd.read_parquet(CACHE)
-        check_snapshot(releases)
+        validate_inputs(releases)
         with Desktop() as api:
             save_benchmark(fetch_benchmark(api, releases.attrs["end"]))
         return
@@ -377,7 +346,7 @@ def pull(*, benchmark_only=False):
     add_payroll_levels(frame, levels)
     add_bulletin_priors(frame, permit_priors)
     frame.attrs = {"end": end, "field": "ACTUAL_RELEASE", "start": FETCH_START, "level_field": "PX_LAST"}
-    check_snapshot(frame)
+    validate_inputs(frame)
     CACHE.parent.mkdir(exist_ok=True)
     temp = CACHE.with_suffix(".partial")
     frame.to_parquet(temp, index=False)
